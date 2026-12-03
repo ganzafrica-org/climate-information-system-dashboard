@@ -56,6 +56,10 @@ export interface DailyWeather {
     uvIndex: number;
     rainChance: number;
     rainAmount: number;
+    peakRainHour?: { time: string; rainAmount: number; hours?: number } | null;
+    rainCategory?: string;
+    cloudCategory?: string;
+    clouds?: number;
     windSpeed: number;
     windDirection: string;
     windStrength: string;
@@ -68,6 +72,7 @@ export interface DailyWeather {
     soilCondition: string;
     extremeWeatherConditions: string[];
     farmingRecommendation: string;
+    weeklyAdvice?: string;
     rainPrediction: {
         willRain: boolean;
         timing: string;
@@ -84,8 +89,13 @@ export interface WeatherAlert {
     createdAt: string;
     message?: string;
     severity?: string;
+    level?: string;
+    priority?: string;
     title?: string;
     description?: string;
+    category?: string;
+    location?: string | { id?: number; name?: string } | null;
+    locationId?: number;
 }
 
 export interface WeatherData {
@@ -94,13 +104,21 @@ export interface WeatherData {
         current: CurrentWeather;
         daily: DailyWeather[];
         alerts: WeatherAlert[];
+        intelligentAlerts?: WeatherAlert[];
     };
+    intelligentAlerts?: WeatherAlert[];
+    alerts?: WeatherAlert[];
     message: string;
     weatherOverview: string;
     alert: {
         id: number;
         type: string;
         createdAt: string;
+        message?: string;
+        title?: string;
+        severity?: string;
+        level?: string;
+        priority?: string;
     };
     weatherDataId: number;
     weatherDataStored: boolean;
@@ -247,4 +265,5 @@ export interface HistoricalWeatherFilters {
 
 export interface WeatherRequestParams {
     type?: 'daily' | 'warning' | 'forecast';
+    createAlert?: boolean;
 }

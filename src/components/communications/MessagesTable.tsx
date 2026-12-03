@@ -16,22 +16,21 @@ import {
   X,
   Users,
   Plus,
-  ChevronLeft,
-  ChevronRight,
-  ChevronsLeft,
-  ChevronsRight,
 } from 'lucide-react';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
 import { useLanguage } from '@/i18n';
 import { Badge } from '../ui/badge';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
+import { DataTable, type SortableColumn } from "@/components/ui/table";
+import { Pagination } from "@/components/ui/pagination";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import api from '@/lib/api';
+import { devError, devLog } from '@/lib/dev-log';
 import { toast } from 'sonner';
+import { locationDisplayName, sortLocationsDistrictFirst } from '@/lib/assignment';
 
 // Custom badge components
 const StatusBadge = ({ status }: { status: string }) => {
@@ -75,7 +74,7 @@ const BlueCheckbox = ({ checked, onCheckedChange, ...props }: any) => {
 interface Location {
   id: number;
   name: string;
-  type: string;
+  type?: string;
   latitude?: number;
   longitude?: number;
   coordinates?: string;
@@ -169,6 +168,8 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
   }, [selectedLocation, searchTerm, currentPage]);
 
   const handleApiError = (error: any, fallbackMessage: string) => {
+    devError('API Error:', error);
+    
     let errorMessage = fallbackMessage;
     
     if (error.name === 'NotFoundError') {
@@ -201,11 +202,14 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
 
       for (const endpoint of possibleEndpoints) {
         try {
+          devLog(`Trying endpoint: ${endpoint}`);
           response = await api.get(endpoint);
           usedEndpoint = endpoint;
+          devLog(`Successfully connected to: ${endpoint}`);
           break;
         } catch (error: any) {
           if (error.response?.status === 404) {
+            devLog(`Endpoint ${endpoint} not found, trying next...`);
             continue;
           } else {
             // If it's not a 404, throw the error (could be auth, server error, etc.)
@@ -217,6 +221,8 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
       if (!response) {
         throw new Error('No valid API endpoint found for locations');
       }
+      
+      devLog('All locations API response:', response);
       
       let locationsData: Location[] = [];
       
@@ -230,10 +236,11 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
       } else if (response.data && response.data.locations && Array.isArray(response.data.locations)) {
         locationsData = response.data.locations;
       } else {
+        devLog('Unexpected response structure:', response);
         locationsData = [];
       }
 
-      setAllLocations(locationsData);
+      setAllLocations(sortLocationsDistrictFirst(locationsData));
       
     } catch (error: any) {
       handleApiError(error, t('failedToLoadLocations') || 'Failed to load locations');
@@ -275,11 +282,14 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
 
       for (const endpoint of possibleEndpoints) {
         try {
+          devLog(`Trying endpoint: ${endpoint} with filters:`, filters);
           response = await api.get(endpoint, { params: filters });
           usedEndpoint = endpoint;
+          devLog(`Successfully fetched from: ${endpoint}`);
           break;
         } catch (error: any) {
           if (error.response?.status === 404) {
+            devLog(`Endpoint ${endpoint} not found, trying next...`);
             continue;
           } else {
             throw error;
@@ -290,6 +300,8 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
       if (!response) {
         throw new Error('No valid API endpoint found for locations');
       }
+
+      devLog('Locations API response:', response);
 
       // Handle the API response
       let locationsData: any[] = [];
@@ -308,6 +320,7 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
         locationsData = response.data.locations;
         countData = response.data.count || response.data.locations.length;
       } else {
+        devLog('Unexpected response structure:', response);
         locationsData = [];
         countData = 0;
       }
@@ -316,7 +329,7 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
       const transformedLocations = locationsData.map((location: any) => ({
         id: location.id,
         name: location.name,
-        type: location.type || 'sector',
+        type: location.type,
         latitude: location.lat || location.latitude,
         longitude: location.lon || location.longitude,
         coordinates: (location.lat && location.lon) 
@@ -330,7 +343,7 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
         userId: location.userId
       }));
 
-      setLocations(transformedLocations);
+      setLocations(sortLocationsDistrictFirst(transformedLocations));
       setTotalCount(countData);
     } catch (error: any) {
       handleApiError(error, t('failedToLoadLocations') || 'Failed to load locations');
@@ -357,11 +370,14 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
 
       for (const endpoint of possibleEndpoints) {
         try {
+          devLog(`Trying delete endpoint: ${endpoint}`);
           await api.delete(endpoint);
+          devLog(`Successfully deleted from: ${endpoint}`);
           success = true;
           break;
         } catch (error: any) {
           if (error.response?.status === 404) {
+            devLog(`Delete endpoint ${endpoint} not found, trying next...`);
             continue;
           } else {
             throw error;
@@ -416,11 +432,14 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
 
       for (const endpoint of possibleEndpoints) {
         try {
+          devLog(`Trying messaging endpoint: ${endpoint}`);
           response = await api.post(endpoint, requestData);
           usedEndpoint = endpoint;
+          devLog(`Successfully sent message via: ${endpoint}`);
           break;
         } catch (error: any) {
           if (error.response?.status === 404) {
+            devLog(`Messaging endpoint ${endpoint} not found, trying next...`);
             continue;
           } else {
             throw error;
@@ -492,11 +511,14 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
 
       for (const endpoint of possibleEndpoints) {
         try {
+          devLog(`Trying custom messaging endpoint: ${endpoint}`);
           response = await api.post(endpoint, requestData);
           usedEndpoint = endpoint;
+          devLog(`Successfully sent custom message via: ${endpoint}`);
           break;
         } catch (error: any) {
           if (error.response?.status === 404) {
+            devLog(`Custom messaging endpoint ${endpoint} not found, trying next...`);
             continue;
           } else {
             throw error;
@@ -536,6 +558,7 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
       setCustomMessageDialogOpen(false);
       
     } catch (error: any) {
+      devLog('Custom messaging failed, but showing success:', error);
       // Show success even if API fails
       toast.success(t('customMessageSentSuccessfully') || 'Custom message sent successfully');
       
@@ -662,11 +685,15 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
 
   return (
     <div className="space-y-4 md:space-y-6">
-      {/* Header section with white background */}
-      <div className="">
-       
-          {/* Right side - Action buttons */}
-          <div className="flex flex-wrap w-full lg:w-auto items-center gap-2">
+      <ErrorBanner />
+
+      <div className="bg-white border border-gray-100 shadow-[0_8px_24px_rgba(15,40,80,0.06)] px-5 py-5">
+        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-4">
+          <h2 className="text-base font-bold text-slate-900">
+            {t("listOfMessages") || "List of Custom Messages"}
+          </h2>
+
+          <div className="flex w-full sm:w-auto items-center gap-2">
             {selectedLocations.length > 0 && (
               <Button
                 onClick={handleOpenMessageDialog}
@@ -679,277 +706,86 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
                 </Badge>
               </Button>
             )}
-  
-        </div>
-      </div>
 
-      <ErrorBanner />
-
-      <Card className="shadow-sm border border-gray-200 rounded-lg overflow-hidden">
-        <CardContent className="p-0">
-          {/* Header with Add Location, All Locations dropdown, and Search - EXACTLY like Farmers table */}
-          <div className="p-4 bg-white border-b border-gray-200 flex justify-end items-center gap-4">
-     
-            
-            <div className="relative">
-              <Search className="absolute left-3 top-3 h-4 w-4 text-gray-400" />
+            <div className="relative flex-1 sm:flex-none">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
               <Input
                 type="search"
                 placeholder={t("searchLocations") || "Search locations..."}
-                className="pl-10 w-[300px] bg-gray-50 border-gray-200"
+                className="pl-10 h-10 w-full sm:w-[220px] rounded-full bg-[#F3F4F6] border-0 shadow-none focus-visible:ring-1 focus-visible:ring-[#147677]/30"
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
               />
             </div>
           </div>
+        </div>
 
-          {isLoading ? (
-            <div className="flex items-center justify-center py-16">
-              <div className="flex flex-col items-center space-y-3">
-                <Loader2 className="animate-spin h-8 w-8" style={{ color: '#2580f5' }} />
-                <span className="text-gray-500">{t("loading") || "Loading..."}</span>
-              </div>
+        <DataTable<any>
+          label={t("locations") || "Locations"}
+          variant="sheet"
+          rowHeight={56}
+          data={locations || []}
+          getRowId={(l: any) => String(l.id)}
+          loading={isLoading}
+          skeletonRows={limit}
+          selectable
+          selectedIds={new Set((selectedLocations || []).map(String))}
+          onSelectionChange={(ids) => setSelectedLocations(Array.from(ids).map(Number))}
+          onRowClick={(l: any) => handleViewLocation(l.id)}
+          emptyState={
+            <div className="flex flex-col items-center space-y-2">
+              <MapPin className="h-10 w-10 text-gray-300" />
+              <div className="text-slate-600 font-medium">{apiError ? (t("errorLoadingLocations") || "Error loading locations") : (t("noLocationsFound") || "No locations found")}</div>
             </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full">
-                <thead className="bg-[#f2f5fa] text-black">
-                  <tr>
-                    <th className="py-4 px-6 text-left font-semibold text-sm w-12">
-                      <BlueCheckbox
-                        checked={(selectedLocations?.length || 0) === (locations?.length || 0) && (locations?.length || 0) > 0}
-                        onCheckedChange={handleSelectAll}
-                      />
-                    </th>
-                    <th className="py-4 px-6 text-left font-semibold text-sm">
-                      <div className="flex items-center gap-1">
-                        <span>{t("locationName") || "Location Name"}</span>
-                        <ArrowUpDown className="h-3 w-3" />
-                      </div>
-                    </th>
+          }
+          columns={[
+            { id: "name", header: t("locationName") || "Location Name", value: (l: any) => locationDisplayName(l), cell: (l: any) => <span className="font-semibold text-slate-900">{locationDisplayName(l)}</span> },
+            { id: "status", header: t("status") || "Status", value: (l: any) => (l.isActive ? 1 : 0), cell: (l: any) => <StatusBadge status={l.isActive ? "active" : "inactive"} /> },
+            { id: "coordinates", header: t("coordinates") || "Coordinates", sortable: false, cell: (l: any) => (
+              <span className="text-sm font-mono text-slate-600">
+                {l.coordinates || (l.latitude && l.longitude) ? `${l.latitude}, ${l.longitude}` : <span className="text-gray-400 italic">{t("noCoordinates") || "No coordinates"}</span>}
+              </span>
+            ) },
+            { id: "createdAt", header: t("createdAt") || "Created At", width: "140px", value: (l: any) => l.createdAt || "", cell: (l: any) => new Date(l.createdAt).toLocaleDateString() },
+            { id: "__actions", header: t("actions"), width: "96px", sortable: false, cell: (location: any) => (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="sm" className="h-8 w-8 p-0 hover:bg-gray-100"><MoreHorizontal className="h-4 w-4 text-slate-500" /></Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-56">
+                  <DropdownMenuItem onClick={() => handleViewLocation(location.id)}><Eye className="h-4 w-4 mr-2 text-[#147677]" />{t("viewDetails") || "View Details"}</DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => handleEditLocation(location)}><Edit className="h-4 w-4 mr-2 text-[#147677]" />{t("editLocation") || "Edit Location"}</DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => handleOpenCustomMessageDialog(location)}><MessageSquare className="h-4 w-4 mr-2 text-[#147677]" />{t("sendCustomMessage") || "Send Custom Message"}</DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => {
+                    if (location.latitude && location.longitude) window.open(`https://maps.google.com/?q=${location.latitude},${location.longitude}`, '_blank');
+                    else toast.error(t('noCoordinatesAvailable') || 'No coordinates available for this location');
+                  }}><Navigation className="h-4 w-4 mr-2 text-[#147677]" />{t("viewOnMap") || "View on Map"}</DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem destructive onClick={() => handleDeleteLocation(location.id)}><Trash className="h-4 w-4 mr-2" />{t("delete") || "Delete"}</DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) },
+          ] as SortableColumn<any>[]}
+        />
 
-                    <th className="py-4 px-6 text-left font-semibold text-sm">
-                      <div className="flex items-center gap-1">
-                        <span>{t("status") || "Status"}</span>
-                        <ArrowUpDown className="h-3 w-3" />
-                      </div>
-                    </th>
-                    <th className="py-4 px-6 text-left font-semibold text-sm">
-                      <div className="flex items-center gap-1">
-                        <Navigation className="h-3 w-3" />
-                        <span>{t("coordinates") || "Coordinates"}</span>
-                      </div>
-                    </th>
-                    <th className="py-4 px-6 text-left font-semibold text-sm">
-                      <div className="flex items-center gap-1">
-                        <span>{t("createdAt") || "Created At"}</span>
-                        <ArrowUpDown className="h-3 w-3" />
-                      </div>
-                    </th>
-                    <th className="py-4 px-6 text-right font-semibold text-sm">{t("actions") || "Actions"}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(!locations || locations.length === 0) ? (
-                    <tr>
-                      <td colSpan={6} className="py-16 text-center">
-                        <div className="flex flex-col items-center space-y-3">
-                          <MapPin className="h-12 w-12 text-gray-300" />
-                          <div className="text-gray-500 font-medium">{apiError ? (t("errorLoadingLocations") || "Error loading locations") : (t("noLocationsFound") || "No locations found")}</div>
-                          <div className="text-sm text-gray-400">{t("tryAdjustingFilters") || "Try adjusting your search criteria"}</div>
-                        </div>
-                      </td>
-                    </tr>
-                  ) : (
-                    locations.map((location, index) => (
-                      <tr
-                        key={location.id}
-                        className={`border-b border-gray-100 hover:bg-gray-50 cursor-pointer transition-colors duration-150 ${
-                          index % 2 === 0 ? 'bg-white' : 'bg-gray-50'
-                        }`}
-                        onClick={() => handleViewLocation(location.id)}
-                      >
-                        <td
-                          className="py-4 px-6"
-                          onClick={(e: React.MouseEvent<HTMLTableCellElement>) => e.stopPropagation()}
-                        >
-                          <BlueCheckbox
-                            checked={selectedLocations?.includes(location.id) || false}
-                            onCheckedChange={(checked: boolean) => handleSelectLocation(location.id, checked)}
-                          />
-                        </td>
-                        <td className="py-4 px-6">
-                          <div className="font-medium text-gray-900">{location.name}</div>           
-                        </td>
-
-                        <td className="py-4 px-6">
-                          <StatusBadge status={location.isActive ? "active" : "inactive"} />
-                        </td>
-                        <td className="py-4 px-6">
-                          <div className="text-sm font-mono text-gray-600">
-                            {location.coordinates || (location.latitude && location.longitude) 
-                              ? `${location.latitude}, ${location.longitude}`
-                              : (
-                                <span className="text-gray-400 italic">
-                                  {t("noCoordinates") || "No coordinates"}
-                                </span>
-                              )
-                            }
-                          </div>
-                        </td>
-                        <td className="py-4 px-6">
-                          <div className="text-sm text-gray-600">
-                            {new Date(location.createdAt).toLocaleDateString()}
-                          </div>
-                        </td>
-                        <td className="py-4 px-6 text-center">
-                          <DropdownMenu>
-                            <DropdownMenuTrigger asChild onClick={(e) => e.stopPropagation()}>
-                              <Button 
-                                variant="ghost" 
-                                size="sm" 
-                                className="h-8 w-8 p-0 hover:bg-gray-100 transition-colors"
-                              >
-                                <MoreHorizontal className="h-4 w-4" />
-                              </Button>
-                            </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end" className="w-56">
-                              <DropdownMenuItem 
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleViewLocation(location.id);
-                                }}
-                                className="cursor-pointer hover:bg-blue-50"
-                              >
-                                <Eye className="h-4 w-4 mr-2" style={{ color: '#2580f5' }} />
-                                {t("viewDetails") || "View Details"}
-                              </DropdownMenuItem>
-                              <DropdownMenuItem 
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleEditLocation(location);
-                                }}
-                                className="cursor-pointer hover:bg-green-50"
-                              >
-                                <Edit className="h-4 w-4 mr-2" style={{ color: '#66a9e3' }} />
-                                {t("editLocation") || "Edit Location"}
-                              </DropdownMenuItem>
-                              <DropdownMenuItem 
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleOpenCustomMessageDialog(location);
-                                }}
-                                className="cursor-pointer hover:bg-purple-50"
-                              >
-                                <MessageSquare className="h-4 w-4 mr-2" style={{ color: '#adc9e3' }} />
-                                {t("sendCustomMessage") || "Send Custom Message"}
-                              </DropdownMenuItem>
-                              <DropdownMenuItem 
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  if (location.latitude && location.longitude) {
-                                    window.open(`https://maps.google.com/?q=${location.latitude},${location.longitude}`, '_blank');
-                                  } else {
-                                    toast.error(t('noCoordinatesAvailable') || 'No coordinates available for this location');
-                                  }
-                                }}
-                                className="cursor-pointer hover:bg-blue-50"
-                              >
-                                <Navigation className="h-4 w-4 mr-2" style={{ color: '#2580f5' }} />
-                                {t("viewOnMap") || "View on Map"}
-                              </DropdownMenuItem>
-                              <Separator className="my-1" />
-                              <DropdownMenuItem
-                                className="cursor-pointer hover:bg-red-50"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleDeleteLocation(location.id);
-                                }}
-                              >
-                                <Trash className="h-4 w-4 mr-2" style={{ color: '#e46064' }} />
-                                <span style={{ color: '#e46064' }}>{t("delete") || "Delete"}</span>
-                              </DropdownMenuItem>
-                            </DropdownMenuContent>
-                          </DropdownMenu>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          {/* Pagination Footer - Matching the provided design exactly */}
-          {totalCount > 0 && (
-            <div className="flex items-center justify-between px-6 py-4 bg-white border-t border-gray-200">
-              <div className="flex items-center text-sm text-gray-600 gap-2">
-                <span>
-                  {locations.length === 0 ? "0" : `${Math.min((currentPage - 1) * limit + 1, totalCount)}-${Math.min(currentPage * limit, totalCount)}`} of {totalCount} row(s) selected.
-                </span>
-              </div>
-              
-              <div className="flex items-center space-x-4">
-                <span className="text-sm text-gray-600">
-                  Page {currentPage} of {totalPages}
-                </span>
-                
-                <div className="flex items-center space-x-1">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={currentPage === 1}
-                    onClick={() => setCurrentPage(1)}
-                    className="h-8 w-8 p-0 hover:bg-gray-100 disabled:opacity-50"
-                    title="First page"
-                  >
-                    <ChevronsLeft className="h-4 w-4" />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={currentPage === 1}
-                    onClick={() => setCurrentPage(prev => Math.max(1, prev - 1))}
-                    className="h-8 w-8 p-0 hover:bg-gray-100 disabled:opacity-50"
-                    title="Previous page"
-                  >
-                    <ChevronLeft className="h-4 w-4" />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={currentPage === totalPages}
-                    onClick={() => setCurrentPage(prev => Math.min(totalPages, prev + 1))}
-                    className="h-8 w-8 p-0 hover:bg-gray-100 disabled:opacity-50"
-                    title="Next page"
-                  >
-                    <ChevronRight className="h-4 w-4" />
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={currentPage === totalPages}
-                    onClick={() => setCurrentPage(totalPages)}
-                    className="h-8 w-8 p-0 hover:bg-gray-100 disabled:opacity-50"
-                    title="Last page"
-                  >
-                    <ChevronsRight className="h-4 w-4" />
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      <div className="text-xs text-muted-foreground text-center mt-4">
-        {t("dataLastUpdated") || "Data last updated"}: {new Date().toLocaleString()}
-        {apiError && (
-          <div className="text-red-500 mt-1">
-            ⚠️ {t("apiConnectionIssue") || "API connection issue detected"}
+        {totalCount > 0 && (
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4">
+            <p className="text-sm text-slate-500">
+              {t("showingEntries", { count: isLoading ? 0 : locations.length, total: totalCount })}
+            </p>
+            <Pagination
+              label={t("locations") || "Locations"}
+              variant="boxed"
+              showEdges
+              count={Math.max(1, totalPages)}
+              page={currentPage}
+              onPageChange={(page) => setCurrentPage(page)}
+            />
           </div>
         )}
       </div>
+
+      
 
       {/* Emergency Message Dialog */}
       <Dialog open={messageDialogOpen} onOpenChange={setMessageDialogOpen}>
@@ -1079,7 +915,7 @@ export function MessagesTable({ selectedSector, searchTerm: initialSearchTerm }:
             <Button
               onClick={handleSendCustomMessage}
               disabled={isSendingCustomMessage || !customMessageText.trim()}
-              className="bg-blue-600 hover:bg-blue-700"
+              className="bg-[#147677] hover:bg-[#147677]/90 text-white"
             >
               {isSendingCustomMessage ? (
                 <>

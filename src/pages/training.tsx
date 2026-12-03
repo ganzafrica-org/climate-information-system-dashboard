@@ -1,5 +1,6 @@
-import { JSX, SVGProps, useState} from 'react';
+import { JSX, useState} from 'react';
 import Head from 'next/head';
+import { useRouter } from 'next/router';
 import {AppLayout} from '@/components/layout/AppLayout';
 import {useLanguage} from '@/i18n';
 import {Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter} from '@/components/ui/card';
@@ -20,7 +21,7 @@ import {
     SelectTrigger,
     SelectValue,
 } from "@/components/ui/select"
-import {Tabs, TabsList, TabsTrigger, TabsContent} from '@/components/ui/tabs';
+import { Tabs } from '@/components/ui/tabs';
 import {Badge} from '@/components/ui/badge';
 import {
     BookOpen,
@@ -39,7 +40,8 @@ import {
     ArrowLeft,
     Share,
     Clock,
-    Eye
+    Eye,
+    MessageSquareText,
 } from 'lucide-react';
 import {Label} from "@/components/ui/label";
 import {Accordion, AccordionContent, AccordionItem, AccordionTrigger} from "@/components/ui/accordion";
@@ -61,6 +63,21 @@ const trainingModules = [
         pdfPath: '/GanzAfrica Booklet_English.pdf',
         pdfPathKinyarwanda: '/GanzAfrica Booklet_Kinyarwanda.pdf',
         image: '/Screensho.png'
+    },
+    {
+        id: 'weather-message-guide',
+        title: 'msgGuide.title',
+        titleEn: 'How Weather Data Are Translate',
+        titleRw: "Uko duhindura iteganyagihe mu magambo",
+        description: 'msgGuide.cardDesc',
+        icon: <MessageSquareText className="h-6 w-6" />,
+        level: 'allLevels',
+        duration: 10,
+        format: 'document',
+        popular: false,
+        new: true,
+        href: '/training/messages',
+        image: '/images/how_we_translate_weather_illustration.png',
     }
 ];
 
@@ -86,10 +103,12 @@ interface Module {
     pdfPath?: string;
     pdfPathKinyarwanda?: string;
     image?: string;
+    href?: string;
 }
 
 const Training = () => {
     const { t, locale } = useLanguage();
+    const router = useRouter();
     const [view, setView] = useState('grid');
     const [searchTerm, setSearchTerm] = useState('');
     const [levelFilter, setLevelFilter] = useState('all');
@@ -122,6 +141,10 @@ const Training = () => {
     };
 
     const handleView = (module: Module) => {
+        if (module.href) {
+            router.push(module.href);
+            return;
+        }
         const pdfPath = locale === 'rw' && module.pdfPathKinyarwanda ? module.pdfPathKinyarwanda : module.pdfPath;
         if (pdfPath) {
             setCurrentPdfUrl(pdfPath);
@@ -191,26 +214,10 @@ const Training = () => {
                         </CardContent>
                     </Card>
                 ) : (
-                    <Tabs defaultValue="modules" value={activeTab} onValueChange={setActiveTab}>
-                            <TabsList>
-                            <TabsTrigger
-                                value="modules"
-                                className="text-gray-700 hover:bg-[#147677]/10 hover:text-[#147677] data-[state=active]:bg-[#147677] data-[state=active]:text-white"
-                            >
-                                <LayoutGrid className="h-4 w-4 mr-2" />
-                                {t('trainingModules')}
-                            </TabsTrigger>
-                            <TabsTrigger
-                                value="faq"
-                                style={{ display: 'none' }}
-                                className="text-gray-700 hover:bg-[#147677]/10 hover:text-[#147677] data-[state=active]:bg-[#147677] data-[state=active]:text-white"
-                            >
-                                <Info className="h-4 w-4 mr-2" />
-                                {t('frequentlyAskedQuestions')}
-                            </TabsTrigger>
-                        </TabsList>
-
-                        <TabsContent value="modules" className="space-y-4 mt-4">
+                  <>                  
+                    <div>
+                        {activeTab === 'modules' && (
+                          <div className="space-y-4 mt-4">
                             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                                 <div className="relative w-full sm:w-auto">
                                     <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
@@ -282,7 +289,7 @@ const Training = () => {
                                                 }}>
                                                     {t('reset')}
                                                 </Button>
-                                                <Button type="submit">
+                                                <Button type="submit" variant="primary">
                                                     {t('apply')}
                                                 </Button>
                                             </DialogFooter>
@@ -317,24 +324,27 @@ const Training = () => {
                                                         <img 
                                                             src={module.image} 
                                                             alt={getTitle(module)}
-                                                            className="w-full h-56 object-contain rounded-lg shadow-sm"
+                                                            className="w-full h-56 object-contain rounded-lg"
                                                         />
                                                     </div>
                                                 )}
                                                 <CardDescription className="text-gray-600 leading-relaxed">{t(module.description)}</CardDescription>
                                             </CardHeader>
                                             <CardContent className="pb-5 pt-2">
-                                                {module.pdfPath && (
+                                                {(module.pdfPath || module.href) && (
                                                     <div className="flex gap-3 mt-4">
                                                         <Button 
-                                                            variant="outline" 
+                                                            variant={module.href ? "primary" : "outline"}
                                                             size="sm" 
-                                                            className="flex-1 border-[#147677]/30 text-[#147677] hover:bg-[#147677]/10 hover:border-[#147677]/50"
+                                                            className={module.href
+                                                                ? "flex-1 bg-[#147677] hover:bg-[#147677]/90 text-white shadow-sm"
+                                                                : "flex-1 border-[#147677]/30 text-[#147677] hover:bg-[#147677]/10 hover:border-[#147677]/50"}
                                                             onClick={() => handleView(module)}
                                                         >
                                                             <Eye className="h-4 w-4 mr-2" />
                                                             {t('view')}
                                                         </Button>
+                                                        {module.pdfPath && (
                                                         <Button 
                                                             variant="primary"
                                                             size="sm" 
@@ -344,6 +354,7 @@ const Training = () => {
                                                             <Download className="h-4 w-4 mr-2" />
                                                             {t('download')}
                                                         </Button>
+                                                        )}
                                                     </div>
                                                 )}
                                             </CardContent>
@@ -372,7 +383,7 @@ const Training = () => {
                                                             <img 
                                                                 src={module.image} 
                                                                 alt={getTitle(module)}
-                                                                className="w-full max-w-2xl h-40 object-contain rounded-lg shadow-sm"
+                                                                className="w-full max-w-2xl h-40 object-contain rounded-lg"
                                                             />
                                                         </div>
                                                     )}
@@ -380,17 +391,20 @@ const Training = () => {
                                                     <p className="text-gray-600 mb-4 leading-relaxed">{t(module.description)}</p>
                                                 </div>
 
-                                                {module.pdfPath && (
+                                                {(module.pdfPath || module.href) && (
                                                     <div className="flex gap-3">
                                                         <Button 
-                                                            variant="outline" 
+                                                            variant={module.href ? "primary" : "outline"}
                                                             size="sm"
-                                                            className="border-[#147677]/30 text-[#147677] hover:bg-[#147677]/10 hover:border-[#147677]/50"
+                                                            className={module.href
+                                                                ? "bg-[#147677] hover:bg-[#147677]/90 text-white shadow-sm"
+                                                                : "border-[#147677]/30 text-[#147677] hover:bg-[#147677]/10 hover:border-[#147677]/50"}
                                                             onClick={() => handleView(module)}
                                                         >
                                                             <Eye className="h-4 w-4 mr-2" />
                                                             {t('view')}
                                                         </Button>
+                                                        {module.pdfPath && (
                                                         <Button 
                                                             variant="primary"
                                                             size="sm"
@@ -400,6 +414,7 @@ const Training = () => {
                                                             <Download className="h-4 w-4 mr-2" />
                                                             {t('download')}
                                                         </Button>
+                                                        )}
                                                     </div>
                                                 )}
                                             </div>
@@ -407,9 +422,11 @@ const Training = () => {
                                     </div>
                                 </Card>
                             )}
-                        </TabsContent>
+                          </div>
+                        )}
 
-                        <TabsContent value="faq" className="space-y-4 mt-4">
+                        {activeTab === 'faq' && (
+                          <div className="space-y-4 mt-4">
                             <div className="relative mb-4">
                                 <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
                                 <Input
@@ -467,8 +484,10 @@ const Training = () => {
                                     </div>
                                 </CardFooter>
                             </Card>
-                        </TabsContent>
-                    </Tabs>
+                          </div>
+                        )}
+                    </div>
+                  </>
                 )}
             </div>
         </AppLayout>

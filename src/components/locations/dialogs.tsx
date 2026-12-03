@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import api from '@/lib/api';
+import { devLog } from '@/lib/dev-log';
 import { Location, ApiResponse, CreateLocationResponse, LocationValidation } from '@/types/farmer';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 
@@ -79,7 +80,7 @@ export function CreateLocationDialog({ open, onOpenChange, onSuccess }: CreateLo
         setIsLoading(true);
         setLocationValidation(null);
         try {
-            const response = await api.post<ApiResponse<CreateLocationResponse>>('/api/users/locations', formData);
+            const response = await api.post<ApiResponse<CreateLocationResponse>>('/api/admin/locations', formData);
             
             // Check for validation warnings
             if (response.data?.validation && !response.data.validation.exactMatch) {
@@ -246,9 +247,9 @@ export function CreateLocationDialog({ open, onOpenChange, onSuccess }: CreateLo
                             checked={formData.isDefault}
                             onCheckedChange={(checked) => setFormData(prev => ({ ...prev, isDefault: !!checked }))}
                             style={{
-                                accentColor: '#3a93f2'
+                                accentColor: '#147677'
                             }}
-                            className="data-[state=checked]:bg-[#3a93f2] data-[state=checked]:border-[#3a93f2]"
+                            className="data-[state=checked]:bg-[#147677] data-[state=checked]:border-[#147677]"
                         />
                         <Label htmlFor="isDefault">{t('setAsDefault') || 'Set as default location'}</Label>
                     </div>
@@ -260,7 +261,7 @@ export function CreateLocationDialog({ open, onOpenChange, onSuccess }: CreateLo
                         <Button 
                             onClick={handleSubmit}
                             disabled={isLoading}
-                            style={{ backgroundColor: '#3a93f2', borderColor: '#3a93f2' }}
+                            style={{ backgroundColor: '#147677', borderColor: '#147677' }}
                             className="hover:opacity-90 text-white"
                         >
                             {isLoading ? (t('creating') || 'Creating...') : (t('createLocation') || 'Create Location')}
@@ -296,19 +297,8 @@ export function ViewLocationDialog({ open, onOpenChange, locationId, onEdit }: V
         setIsLoading(true);
         setError(null);
         try {
-            // Try admin endpoint first, fallback to users endpoint
-            let response;
-            try {
-                response = await api.get(`/api/admin/locations/${id}`);
-            } catch (adminError: any) {
-                if (adminError.response?.status === 404) {
-                    // Fallback to users endpoint
-                    response = await api.get(`/api/users/locations/${id}`);
-                } else {
-                    throw adminError;
-                }
-            }
-            // Debug log
+            const response = await api.get(`/api/admin/locations/${id}`);
+            devLog('API Response:', response.data); // Debug log
             
             // Handle different possible response structures
             let locationData = null;
@@ -324,16 +314,9 @@ export function ViewLocationDialog({ open, onOpenChange, locationId, onEdit }: V
             
             setLocation(locationData);
         } catch (error: any) {
-            // Handle 404 errors gracefully - endpoint might not exist
-            if (error.response?.status === 404) {
-                const errorMessage = error.response?.data?.message || 'Location endpoint not found';
-                setError(t('locationNotFound') || 'Location not found');
-                toast.error(t('locationNotFound') || 'Location not found');
-            } else {
-                const message = error.response?.data?.message || error.message || t('failedToLoadLocation');
-                setError(message);
-                toast.error(message);
-            }
+            const message = error.response?.data?.message || error.message || t('failedToLoadLocation');
+            setError(message);
+            toast.error(message);
         } finally {
             setIsLoading(false);
         }
@@ -442,7 +425,7 @@ export function ViewLocationDialog({ open, onOpenChange, locationId, onEdit }: V
                         <Button 
                             variant="default" 
                             onClick={() => onEdit(location)}
-                            style={{ backgroundColor: '#3a93f2', borderColor: '#3a93f2' }}
+                            style={{ backgroundColor: '#147677', borderColor: '#147677' }}
                             className="hover:opacity-90 text-white"
                         >
                             <Edit className="h-4 w-4 mr-2" />
@@ -628,9 +611,9 @@ export function EditLocationDialog({ open, onOpenChange, location, onSuccess }: 
                             checked={formData.isDefault}
                             onCheckedChange={(checked) => setFormData(prev => ({ ...prev, isDefault: !!checked }))}
                             style={{
-                                accentColor: '#3a93f2'
+                                accentColor: '#147677'
                             }}
-                            className="data-[state=checked]:bg-[#3a93f2] data-[state=checked]:border-[#3a93f2]"
+                            className="data-[state=checked]:bg-[#147677] data-[state=checked]:border-[#147677]"
                         />
                         <Label htmlFor="edit-isDefault">{t('setAsDefault') || 'Set as default location'}</Label>
                     </div>
@@ -642,7 +625,7 @@ export function EditLocationDialog({ open, onOpenChange, location, onSuccess }: 
                         <Button 
                             onClick={handleSubmit}
                             disabled={isLoading}
-                            style={{ backgroundColor: '#3a93f2', borderColor: '#3a93f2' }}
+                            style={{ backgroundColor: '#147677', borderColor: '#147677' }}
                             className="hover:opacity-90 text-white"
                         >
                             {isLoading ? (t('updating') || 'Updating...') : (t('updateLocation') || 'Update Location')}

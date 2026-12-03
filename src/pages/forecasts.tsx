@@ -1,815 +1,654 @@
-import React, { useState, useEffect } from "react";
-import { NextPage } from "next";
-import Head from "next/head";
-import { AppLayout } from "@/components/layout/AppLayout";
-import { useLanguage } from "@/i18n";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle} from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { Badge } from "@/components/ui/badge";
-import {ScrollArea, ScrollBar} from "@/components/ui/scroll-area";
+import { useCallback, useEffect, useMemo, useState } from "react"
+import type { NextPage } from "next"
+import Head from "next/head"
+import Link from "next/link"
+import dynamic from "next/dynamic"
+import { useRouter } from "next/router"
+import { useQuery } from "@tanstack/react-query"
 import {
-  AlertCircle, ChevronDown, ChevronLeft, ChevronRight, CloudDrizzle, CloudRain,
-  Cloud, Download, MapPin, Share2, Sun, Wind, RefreshCw, Loader2, Droplets, WifiOff, AlertTriangle, Calendar
-} from "lucide-react";
-import { toast } from "sonner";
-import api from "@/lib/api";
+  Check, ChevronDown, ChevronUp, CloudAlert, CloudOff, Copy, Download, Droplet, Droplets, MapPin,
+  Bell, MessageSquareText, Sprout, TriangleAlert, Umbrella, Wind, X, type LucideIcon,
+} from "lucide-react"
+import { AppLayout } from "@/components/layout/AppLayout"
+import { ConditionIcon } from "@/components/weather/ConditionIcon"
+import { SectorMenu } from "@/components/weather/SectorMenu"
+import { StateCard } from "@/components/weather/StateCard"
+import { Skeleton } from "@/components/ui/skeleton"
+import type { FeatureCollection } from "@/lib/soil"
+import type { DailyWeather, HourlyForecast, WeatherAlert } from "@/types/weather"
 import {
-  WeatherData, ApiResponse, WeatherRequestParams
-} from "@/types/weather";
-import { Location, LocationsResponse } from "@/types/farmer";
-import { RainTimingDisplay } from '@/components/ui/rain-timing';
-import { HourlyForecastDisplay } from '@/components/ui/hourly-forecast';
+  SECTORS, NO_DATA_FILL, RAIN_CAT_FILL, asRainCat, conditionOf, rainCatFromApi, rainfallCategory, sectorDays, tempRamp, useLocationWeather, useSectorWeather, warmRamp, type Day, type RainCat,
+} from "@/lib/weather"
+import { addISODays, dayMonth, downloadCsv, escapeHtml, kigaliTodayISO, monthName, useWx, weekday } from "@/lib/weatherFormat"
+import { useAuth } from "@/hooks/useAuth"
+import {
+  MUSANZE_DISTRICT_LOCATION,
+  WEATHER_PLACES,
+  defaultLocationName,
+  isDistrictLocationName,
+} from "@/lib/assignment"
 
-const getWeatherIcon = (condition: string, isActive = false): React.ReactElement => {
-  const baseClass = "h-8 w-8";
-  const iconMap: { [key: string]: React.ReactElement } = {
-    'clear': <Sun className={`${baseClass} ${isActive ? 'text-white' : 'text-yellow-500'}`} />,
-    'clouds': <Cloud className={`${baseClass} ${isActive ? 'text-white' : 'text-slate-400'}`} />,
-    'rain': <CloudRain className={`${baseClass} ${isActive ? 'text-white' : 'text-blue-900'}`} />,
-    'drizzle': <CloudDrizzle className={`${baseClass} ${isActive ? 'text-white' : 'text-blue-400'}`} />,
-    'snow': <CloudDrizzle className={`${baseClass} ${isActive ? 'text-white' : 'text-cyan-400'}`} />,
-    'thunderstorm': <CloudRain className={`${baseClass} ${isActive ? 'text-white' : 'text-purple-600'}`} />,
-  };
+const WeatherMap = dynamic(() => import("@/components/WeatherSectorMap"), {
+  ssr: false,
+  loading: () => <div className="h-full w-full animate-pulse rounded-[10px] bg-muted" />,
+})
 
-  const conditionKey = condition.toLowerCase();
-  return iconMap[conditionKey] || <Cloud className={`${baseClass} ${isActive ? 'text-white' : 'text-slate-500'}`} />;
-};
+function useGeo(file: string) {
+  return useQuery({
+    queryKey: ["soil-geo", file],
+    queryFn: async () => {
+      const res = await fetch(`/suitability-vs-susceptability/${encodeURIComponent(file)}`)
+      if (!res.ok) throw new Error(`Failed to load ${file}`)
+      return (await res.json()) as FeatureCollection
+    },
+    staleTime: 60 * 60 * 1000,
+  })
+}
 
-const handleApiError = (error: any, t: any) => {
-  if (error.code === 'ECONNABORTED' || error.message?.includes('timeout')) {
-    toast.error(t('requestTimeout') || 'Request timed out. Please try again.');
-    return 'timeout';
-  } else if (error.response?.status === 404) {
-    toast.error(t('dataNotFound') || 'Data not found for this location.');
-    return 'not_found';
-  } else if (error.response?.status >= 500) {
-    // Check if it's a weather API configuration error
-    const errorMessage = error.response?.data?.message || '';
-    if (errorMessage.includes('Weather API key not configured') || errorMessage.includes('Weather API request failed')) {
-      toast.error(t('weatherApiNotConfigured') || 'Weather API is not configured on the server.');
-      return 'api_not_configured';
-    }
-    toast.error(t('serverError') || 'Server error. Please try again later.');
-    return 'server_error';
-  } else if (error.code === 'ERR_NETWORK' || !navigator.onLine) {
-    toast.error(t('networkError') || 'Network error. Please check your connection.');
-    return 'network_error';
-  } else {
-    toast.error(t('failedToLoadWeather') || 'Failed to load weather data.');
-    return 'unknown_error';
-  }
-};
+const LIST_PREVIEW = 6
+const ALERT_CATEGORIES = ["rainfall", "flooding", "temperature"]
+
+const kigaliHour = (dt: number) =>
+  +new Intl.DateTimeFormat("en-GB", { hour: "2-digit", hour12: false, timeZone: "Africa/Kigali" }).format(new Date(dt * 1000)) % 24
+const kigaliTime = (d: Date) =>
+  new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Africa/Kigali" }).format(d)
+
+type Banner = { key: string; title: string; text: string; cta?: { label: string; onClick: () => void } }
 
 const Forecasts: NextPage = () => {
-  const { t } = useLanguage();
+  const { w, t, lang, ago } = useWx()
+  const router = useRouter()
+  const { user, isLoading: authLoading } = useAuth()
 
-  const [locations, setLocations] = useState<Location[]>([]);
-  const [selectedLocation, setSelectedLocation] = useState<Location | null>(null);
-  const [weatherData, setWeatherData] = useState<WeatherData | null>(null);
-  const [activeDay, setActiveDay] = useState(0);
-  const [isLoading, setIsLoading] = useState(true);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [hasError, setHasError] = useState(false);
-  const [errorType, setErrorType] = useState<string>('');
-  const [forecastFilter, setForecastFilter] = useState<'all' | '7days' | '10days' | '14days' | '16days'>('all');
+  const [sector, setSectorState] = useState(MUSANZE_DISTRICT_LOCATION)
+  const [dayState, setDayIdx] = useState(0)
+  const [metric, setMetric] = useState<"rain" | "temp">("rain")
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const [allDays, setAllDays] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [shareOpen, setShareOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const [dismissed, setDismissed] = useState<string[]>([])
+  const [heavyDismissed, setHeavyDismissed] = useState<string | null>(null)
 
   useEffect(() => {
-    fetchLocations();
-  }, []);
+    try {
+      setHeavyDismissed(sessionStorage.getItem("forecast-heavy-rain"))
+    } catch {
+      /* keep the notice visible if storage is blocked */
+    }
+  }, [])
 
+  // ?sector= keeps the selection shareable and survives reloads
   useEffect(() => {
-    if (selectedLocation) {
-      fetchWeatherData(selectedLocation.id);
+    if (!router.isReady || authLoading) return
+    const q = router.query.sector
+    const places = WEATHER_PLACES as readonly string[]
+    if (typeof q === "string" && places.includes(q)) {
+      setSectorState(q)
+      return
     }
-  }, [selectedLocation]);
+    setSectorState(defaultLocationName(user))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [router.isReady, authLoading, user?.assignmentLevel, user?.sectorName])
+  const setSector = (s: string) => {
+    setSectorState(s)
+    setMenuOpen(false)
+    router.replace({ pathname: router.pathname, query: { ...router.query, sector: s } }, undefined, { shallow: true })
+  }
 
-  const fetchLocations = async () => {
+  const weatherQ = useSectorWeather()
+  const sectorsGeo = useGeo("Sectors.geojson")
+  const districtGeo = useGeo("Musanze_District_Boundary.geojson")
+
+  const all = useMemo(() => weatherQ.data?.sectors ?? [], [weatherQ.data])
+  const daysBySector = useMemo(() => {
+    const m: Record<string, Day[]> = {}
+    all.forEach((s) => (m[s.sector] = sectorDays(s)))
+    return m
+  }, [all])
+  const sw = all.find((s) => s.sector === sector)
+    ?? (isDistrictLocationName(sector) ? all.find((s) => isDistrictLocationName(s.sector)) : undefined)
+  const days = sw ? sectorDays(sw) : (daysBySector[sector] ?? [])
+  const nDays = days.length
+  const dayIdx = Math.min(dayState, Math.max(0, nDays - 1))
+  const d: Day | undefined = days[dayIdx]
+  const todayIso = kigaliTodayISO()
+  const tomorrowIso = addISODays(todayIso, 1)
+  const todayIdx = days.findIndex((x) => x.iso === todayIso)
+  const isToday = d?.iso === todayIso
+
+  // Overview, farming advice, soil, confidence, 3-hourly and alerts for the selected sector
+  const locQ = useLocationWeather(sw?.locationId)
+  const loc = locQ.data
+  const utcIso = (dt: Date) => dt.toISOString().slice(0, 10)
+  const locDay: DailyWeather | undefined = d
+    ? loc?.weather?.daily?.find((x) => x.date === d.iso || x.date === utcIso(d.date))
+    : undefined
+  const sectorDay = sw?.days?.[dayIdx]
+  const overview = locDay?.overview || (isToday ? sw?.overview : sectorDay?.overview) || ""
+  const advice = sectorDay?.farmingAdvice || sectorDay?.farmingRecommendation || locDay?.farmingRecommendation || (isToday ? sw?.farmingAdvice || sw?.farmingRecommendation : "") || ""
+  const hourly = useMemo<HourlyForecast[]>(() => loc?.weather?.daily?.find((x) => x.hourly?.length)?.hourly ?? (sw as { hourly?: HourlyForecast[] } | undefined)?.hourly ?? [], [loc, sw])
+
+  const isLoading = weatherQ.isLoading
+  const isDown = weatherQ.isError
+  const noData = !isLoading && !isDown && nDays === 0
+
+  // ---- text helpers ----
+  const dayName = (x: Day) => (x.iso === todayIso ? w("today") : x.iso === tomorrowIso ? w("tomorrow") : weekday(x.date, lang))
+  const longDate = (x: Day) => `${weekday(x.date, lang, true)}, ${dayMonth(x.date, lang, { long: true })}`
+  const formatBackendMm = (mm: number) => {
+    if (Number.isInteger(mm)) return String(mm)
+    return String(parseFloat(mm.toPrecision(12)))
+  }
+  const rainCatOf = (x: Day) =>
+    asRainCat(x.rainCategory) ?? (x.rainfall != null ? rainfallCategory(x.rainfall) : undefined)
+  const rainText = (x: Day) => {
+    const cat = rainCatOf(x)
+    return cat ? w(`rainCat.${cat}`) : ""
+  }
+  const rainWithMm = (x: Day) => {
+    const mm = x.rainfall
+    const word = rainText(x)
+    if (mm == null) return word || "–"
+    return word ? `${formatBackendMm(mm)} mm (${word})` : `${formatBackendMm(mm)} mm`
+  }
+  const condLabel = (x: Day) => w(`cond.${x.condition}`)
+
+  // ---- coming days ----
+  const tMin = days.length ? Math.min(...days.map((x) => x.tempMin)) : 0
+  const tMax = days.length ? Math.max(...days.map((x) => x.tempMax)) : 1
+  const span = Math.max(1, tMax - tMin)
+  const shownDays = allDays ? days : days.slice(0, LIST_PREVIEW)
+
+  // ---- sector map ----
+  const isRain = metric === "rain"
+  const sectorRows = useMemo(
+    () => SECTORS.map((s) => ({ s, x: daysBySector[s]?.[dayIdx] as Day | undefined })),
+    [daysBySector, dayIdx]
+  )
+  const withData = sectorRows.filter((r): r is { s: (typeof SECTORS)[number]; x: Day } => !!r.x)
+  const sMin = withData.length ? Math.min(...withData.map((r) => r.x.tempMax)) : 0
+  const sMax = withData.length ? Math.max(...withData.map((r) => r.x.tempMax)) : 1
+  const tT = (x: Day) => (x.tempMax - sMin) / Math.max(1, sMax - sMin)
+  const { mapFills, mapLabels } = useMemo(() => {
+    const fills: Record<string, string> = {}
+    const labels: Record<string, string> = {}
+    sectorRows.forEach(({ s, x }) => {
+      if (!x) { fills[s] = NO_DATA_FILL; labels[s] = "–"; return }
+      fills[s] = isRain ? RAIN_CAT_FILL[rainCatFromApi(x)] : tempRamp(tT(x))
+      labels[s] = isRain ? w(`rainCat.${rainCatFromApi(x)}`) : `${x.tempMax}°`
+    })
+    return { mapFills: fills, mapLabels: labels }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sectorRows, isRain, sMin, sMax, lang])
+  const ranked = [...withData].sort((a, b) => (isRain ? (b.x.rainfall ?? 0) - (a.x.rainfall ?? 0) : b.x.tempMax - a.x.tempMax))
+  const whenWord = d ? (dayIdx <= 1 ? dayName(d).toLowerCase() : weekday(d.date, lang, true)) : ""
+  const rankSentence = ranked.length
+    ? (() => {
+        const top3 = ranked.slice(0, 3).map(({ s, x }) => (isRain ? `${s} ${w(`rainCat.${rainCatFromApi(x)}`)}` : `${s} ${x.tempMax}°`)).join(", ")
+        const last = ranked[ranked.length - 1]
+        return isRain
+          ? w("wettest", { when: whenWord, list: top3, last: `${last.s} ${w(`rainCat.${rainCatFromApi(last.x)}`)}` })
+          : w("warmest", { when: whenWord, list: top3, last: `${last.s} ${last.x.tempMax}°` })
+      })()
+    : ""
+  const rainCats: RainCat[] = ["no_rain", "trace", "light_rain", "moderate_rain", "heavy_rain", "very_heavy"]
+  const legend = isRain
+    ? rainCats.map((k) => ({ color: RAIN_CAT_FILL[k], label: w(`rainCat.${k}`) }))
+    : [{ color: tempRamp(0), label: `${w("cooler")} ${sMin}°` }, { color: tempRamp(1), label: `${w("warmer")} ${sMax}°` }]
+
+  const popupHtml = useCallback(
+    (s: string) => {
+      const x = daysBySector[s]?.[dayIdx]
+      if (!x) return `<div style="font-size:15px;font-weight:700;">${escapeHtml(s)}</div><div style="font-size:14px;color:#64748b;margin-top:4px;">${escapeHtml(w("noFcTitle", { s }))}</div>`
+      const row = (k: string, v: string) =>
+        `<div style="display:flex;justify-content:space-between;gap:12px;font-size:14px;padding:3px 0;"><span style="color:#64748b;">${escapeHtml(k)}</span><b style="font-weight:600;color:#0f172a;font-variant-numeric:tabular-nums;">${escapeHtml(v)}</b></div>`
+      return `<div style="margin-bottom:6px;"><div style="font-size:15px;font-weight:700;color:#0f172a;">${escapeHtml(s)}</div><div style="font-size:13px;color:#64748b;">${escapeHtml(`${dayName(x)} · ${condLabel(x)}`)}</div></div>`
+        + row(w("rain"), rainText(x))
+        + row(w("popupChance"), `${x.rainChance}%`)
+        + row(w("popupTemp"), `${x.tempMax}° / ${x.tempMin}°`)
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [daysBySector, dayIdx, lang]
+  )
+
+  // ---- alerts (backend text only) ----
+  const serverAlerts: WeatherAlert[] = (loc?.intelligentAlerts ?? loc?.weather?.intelligentAlerts ?? []).filter(
+    (a) => ["high", "critical"].includes(String(a.level || a.priority)) && ALERT_CATEGORIES.includes(String(a.category))
+  )
+  const banners: Banner[] = []
+  serverAlerts.forEach((a) => {
+    const title = a.title?.trim()
+    const text = (a.message || a.description || "").trim()
+    if (!title && !text) return
+    const key = `srv-${sector}-${a.id ?? a.category}`
+    if (!dismissed.includes(key)) banners.push({ key, title: title || text, text })
+  })
+
+  // ---- SMS (backend values only) ----
+  const smsText = d
+    ? [sector, `${dayName(d).toLowerCase()}: ${d.tempMin}–${d.tempMax}°C`, w("rainChanceLine", { rain: rainText(d), p: d.rainChance }), overview, advice]
+        .filter(Boolean)
+        .join(". ")
+        .replace(/\.\s*\./g, ".")
+    : ""
+  const copySms = () => {
+    navigator.clipboard?.writeText(smsText).catch(() => {})
+    setCopied(true)
+    setTimeout(() => setCopied(false), 2000)
+  }
+
+  const exportCsv = () => {
+    const rows: (string | number)[][] = [["Sector", "Date", "Condition", "High_C", "Low_C", "RainChance_pct", "Rain_mm", "Humidity_pct", "Wind_kmh"]]
+    SECTORS.forEach((s) => (daysBySector[s] ?? []).forEach((x) =>
+      rows.push([s, x.iso, x.condition, x.tempMax, x.tempMin, x.rainChance, x.rainfall ?? "", x.humidity ?? "", x.windKmh])
+    ))
+    downloadCsv(`musanze_forecast_${days[0]?.iso ?? "export"}.csv`, rows)
+  }
+
+  const generatedAt = weatherQ.data?.generatedAt
+  const subtitle = [w("district"), generatedAt ? `${w("updated", { ago: ago(generatedAt) })} (${kigaliTime(new Date(generatedAt))})` : ""].filter(Boolean).join(" · ")
+
+  const heavyLabel = (date: Date) => {
+    const week = weekday(date, lang, true)
+    const month = monthName(date.getMonth(), lang, true)
+    const dayNum = date.getDate()
+    if (lang === "rw") {
+      const bare = week.replace(/^Kuwa\s+/i, "").replace(/^Ku\s+/i, "")
+      const dayName = bare.charAt(0).toUpperCase() + bare.slice(1)
+      return `${dayName}, ${dayNum} ${month}`
+    }
+    return `${week}, ${month} ${dayNum}`
+  }
+  const heavyDays = days.filter((x) => {
+    const cat = asRainCat(x.rainCategory) ?? (x.rainfall != null ? rainfallCategory(x.rainfall) : undefined)
+    return cat === "heavy_rain" || cat === "very_heavy"
+  })
+  const firstHeavy = heavyDays[0]
+  const heavyKind = firstHeavy && ((asRainCat(firstHeavy.rainCategory) ?? rainfallCategory(firstHeavy.rainfall || 0)) === "very_heavy")
+    ? "weatherWatchVeryHeavy"
+    : "weatherWatchHeavy"
+  const heavyText = firstHeavy
+    ? t(heavyKind, { location: sector, day: heavyLabel(firstHeavy.date), mm: formatBackendMm(firstHeavy.rainfall ?? 0) })
+    : ""
+  const heavyKey = firstHeavy ? `${sector}:${firstHeavy.iso}:${heavyKind}:${firstHeavy.rainfall ?? ""}` : ""
+  const heavyVisible = Boolean(firstHeavy) && heavyDismissed !== heavyKey
+  const hideHeavy = () => {
+    setHeavyDismissed(heavyKey)
     try {
-      setHasError(false);
-      const response = await api.get<ApiResponse<LocationsResponse>>('/api/users/locations/all', {
-        params: { limit: 100 }
-      });
-
-      if (response?.data?.locations) {
-        setLocations(response.data.locations);
-        if (response.data.locations.length > 0) {
-          setSelectedLocation(response.data.locations[0]);
-        }
-      } else {
-        setLocations([]);
-        setHasError(true);
-        setErrorType('no_locations');
-        toast.error(t('noLocationsFound') || 'No locations found.');
-      }
-    } catch (error: any) {
-      const errorType = handleApiError(error, t);
-      setLocations([]);
-      setHasError(true);
-      setErrorType(errorType);
-    } finally {
-      setIsLoading(false);
+      sessionStorage.setItem("forecast-heavy-rain", heavyKey)
+    } catch {
+      /* the notice still closes for this page view */
     }
-  };
-
-  const fetchWeatherData = async (locationId: number) => {
-    try {
-      setIsLoading(true);
-      setHasError(false);
-      setErrorType('');
-
-      const params: WeatherRequestParams = { type: 'daily' };
-      const response = await api.get<ApiResponse<WeatherData>>(
-          `/api/weather/location/${locationId}`,
-          { params }
-      );
-
-      if (response?.data?.weather?.daily && response.data.weather.daily.length > 0) {
-        setWeatherData(response.data);
-
-        const todayIndex = response.data.weather.daily.findIndex(day => day.isToday);
-        if (todayIndex !== -1) {
-          setActiveDay(todayIndex);
-        } else {
-          setActiveDay(0);
-        }
-      } else {
-        setWeatherData(null);
-        setHasError(true);
-        setErrorType('no_data');
-        toast.error(t('noWeatherDataAvailable') || 'No weather data available for this location.');
-      }
-    } catch (error: any) {
-      const errorType = handleApiError(error, t);
-      setWeatherData(null);
-      setHasError(true);
-      setErrorType(errorType);
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const handleRefresh = async () => {
-    if (!selectedLocation) return;
-
-    setIsRefreshing(true);
-    try {
-      await fetchWeatherData(selectedLocation.id);
-      if (!hasError) {
-        toast.success(t('weatherDataRefreshed') || 'Weather data updated successfully.');
-      }
-    } catch (error) {
-
-    } finally {
-      setIsRefreshing(false);
-    }
-  };
-
-  const handleExportForecast = () => {
-    if (!filteredForecastData.length) {
-      toast.error(t('noDataToExport') || 'No data available to export.');
-      return;
-    }
-
-    try {
-      const exportData = filteredForecastData.map(day => ({
-        [t('date') || 'Date']: day.date,
-        [t('day') || 'Day']: day.dayOfWeek,
-        [t('condition') || 'Condition']: day.condition,
-        [t('tempMin') || 'Min Temp']: `${day.tempMin}°C`,
-        [t('tempMax') || 'Max Temp']: `${day.tempMax}°C`,
-        [t('humidity') || 'Humidity']: `${day.humidity}%`,
-        [t('rainChance') || 'Rain Chance']: `${day.rainChance}%`,
-        [t('rainAmount') || 'Rain Amount']: `${day.rainAmount}mm`,
-        [t('windSpeed') || 'Wind Speed']: `${day.windSpeed} km/h`,
-        [t('windDirection') || 'Wind Direction']: day.windDirection,
-        [t('overview') || 'Overview']: day.overview,
-        [t('farmingRecommendation') || 'Farming Recommendation']: day.farmingRecommendation,
-        [t('soilCondition') || 'Soil Condition']: day.soilCondition,
-      }));
-
-      const filename = `weather_forecast_${selectedLocation?.name || 'location'}_${forecastFilter}_${new Date().toISOString().split('T')[0]}.csv`;
-      api.exportAsCSV(exportData, filename);
-
-      toast.success(t('forecastExportedSuccessfully') || 'Forecast exported successfully.');
-    } catch (error) {
-      toast.error(t('failedToExportForecast') || 'Failed to export forecast.');
-    }
-  };
-
-  const handleShareForecast = () => {
-    if (!weatherData || !selectedLocation || !filteredForecastData.length) {
-      toast.error(t('noDataToShare') || 'No data available to share.');
-      return;
-    }
-
-    try {
-      const activeDayData = filteredForecastData[activeDay];
-      const shareText = `Weather Forecast for ${selectedLocation.name}\n${activeDayData.dayOfWeek}, ${activeDayData.formattedDate}\n${activeDayData.condition}\nTemp: ${activeDayData.tempMin}°C - ${activeDayData.tempMax}°C\nRain: ${activeDayData.rainChance}%\n\nOverview: ${activeDayData.overview}\n\nFarming Recommendation: ${activeDayData.farmingRecommendation}`;
-
-      if (navigator.share) {
-        navigator.share({
-          title: `Weather Forecast - ${selectedLocation.name}`,
-          text: shareText,
-        }).catch(() => {
-          // Share failed, fallback to clipboard
-          navigator.clipboard.writeText(shareText).then(() => {
-            toast.success(t('forecastCopiedToClipboard') || 'Forecast copied to clipboard.');
-          }).catch(() => {
-            toast.error(t('failedToCopyForecast') || 'Failed to copy forecast.');
-          });
-        });
-      } else {
-        navigator.clipboard.writeText(shareText).then(() => {
-          toast.success(t('forecastCopiedToClipboard') || 'Forecast copied to clipboard.');
-        }).catch(() => {
-          toast.error(t('failedToCopyForecast') || 'Failed to copy forecast.');
-        });
-      }
-    } catch (error) {
-      toast.error(t('failedToShareForecast') || 'Failed to share forecast.');
-    }
-  };
-
-  // Filter forecast data based on selected filter
-  const filteredForecastData = weatherData?.weather?.daily ? (() => {
-    const allDays = weatherData.weather.daily;
-    switch (forecastFilter) {
-      case '7days':
-        return allDays.slice(0, 7);
-      case '10days':
-        return allDays.slice(0, 10);
-      case '14days':
-        return allDays.slice(0, 14);
-      case '16days':
-        return allDays.slice(0, 16);
-      case 'all':
-      default:
-        return allDays;
-    }
-  })() : [];
-
-  // Reset active day when filter changes
-  useEffect(() => {
-    if (activeDay >= filteredForecastData.length && filteredForecastData.length > 0) {
-      setActiveDay(0);
-    }
-  }, [forecastFilter, filteredForecastData.length]);
-
-  const getFilterOptions = () => {
-    if (!weatherData?.weather?.daily?.length) return [];
-    
-    const totalDays = weatherData.weather.daily.length;
-    const options = [
-      { value: 'all', label: t('allDays') || `${t('all') || 'All'} ${totalDays} ${t('days') || 'days'}`, available: true }
-    ];
-
-    if (totalDays >= 7) {
-      options.push({ value: '7days', label: t('7days') || '7 days', available: true });
-    }
-    if (totalDays >= 10) {
-      options.push({ value: '10days', label: t('10days') || '10 days', available: true });
-    }
-    if (totalDays >= 14) {
-      options.push({ value: '14days', label: t('14days') || '14 days', available: true });
-    }
-    if (totalDays >= 16) {
-      options.push({ value: '16days', label: t('16days') || '16 days', available: true });
-    }
-
-    return options;
-  };
-
-  const renderEmptyState = () => {
-    let icon = <CloudRain className="h-12 w-12 text-slate-400 mx-auto mb-4" />;
-    let title = t('noWeatherData') || 'No Weather Data';
-    let description = t('noWeatherDataDescription') || 'Unable to load weather data at the moment.';
-
-    switch (errorType) {
-      case 'timeout':
-        icon = <WifiOff className="h-12 w-12 text-slate-400 mx-auto mb-4" />;
-        title = t('requestTimeout') || 'Request Timed Out';
-        description = t('timeoutDescription') || 'The request took too long to complete. Please check your connection and try again.';
-        break;
-      case 'network_error':
-        icon = <WifiOff className="h-12 w-12 text-slate-400 mx-auto mb-4" />;
-        title = t('networkError') || 'Network Error';
-        description = t('networkErrorDescription') || 'Please check your internet connection and try again.';
-        break;
-      case 'server_error':
-        icon = <AlertTriangle className="h-12 w-12 text-slate-400 mx-auto mb-4" />;
-        title = t('serverError') || 'Server Error';
-        description = t('serverErrorDescription') || 'Our servers are experiencing issues. Please try again later.';
-        break;
-      case 'not_found':
-        icon = <MapPin className="h-12 w-12 text-slate-400 mx-auto mb-4" />;
-        title = t('dataNotFound') || 'Data Not Found';
-        description = t('dataNotFoundDescription') || 'No weather data available for the selected location.';
-        break;
-      case 'no_locations':
-        icon = <MapPin className="h-12 w-12 text-slate-400 mx-auto mb-4" />;
-        title = t('noLocations') || 'No Locations';
-        description = t('noLocationsDescription') || 'No locations available. Please add a location first.';
-        break;
-      default:
-        break;
-    }
-
-    return (
-        <Card className="border-0 shadow-lg">
-          <CardContent className="flex items-center justify-center py-12">
-            <div className="text-center max-w-md">
-              {icon}
-              <h3 className="text-lg font-medium mb-2 text-slate-700">{title}</h3>
-              <p className="text-slate-500 mb-4">
-                {description}
-              </p>
-              <Button
-                  variant="outline"
-                  onClick={errorType === 'no_locations' ? fetchLocations : handleRefresh}
-                  disabled={isRefreshing || isLoading}
-                  className="bg-[#147677] hover:bg-[#147677]/90 text-white border-[#147677]"
-              >
-                <RefreshCw className={`h-4 w-4 mr-2 ${(isRefreshing || isLoading) ? 'animate-spin' : ''}`} />
-                {(isRefreshing || isLoading) ? (t('loading') || 'Loading...') : (t('tryAgain') || 'Try Again')}
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-    );
-  };
-
-  if (isLoading && !weatherData && !hasError) {
-    return (
-        <AppLayout>
-          <div className="flex items-center justify-center min-h-[400px]">
-            <div className="text-center">
-              <Loader2 className="animate-spin h-8 w-8 mx-auto mb-2 text-blue-600" />
-              <p className="text-slate-600">{t('loadingWeatherData') || 'Loading weather data...'}</p>
-            </div>
-          </div>
-        </AppLayout>
-    );
   }
 
   return (
-      <AppLayout>
-        <Head>
-          <title>
-            {t("forecasts") || "Forecasts"} | {t("climateInformationSystem") || "Teganyamuhinzi"}
-          </title>
-        </Head>
-
-        <div className="space-y-4 md:space-y-6">
-          
-          <div className="bg-gradient-to-br from-[#147677] via-[#0f5f5f] to-[#0c4d4d] rounded-2xl p-6 text-white shadow-xl">
-            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-              <div className="flex items-center gap-4">
-                <div className="bg-white/20 backdrop-blur-sm p-3 rounded-xl border border-white/10">
-                  <CloudRain className="h-6 w-6" />
+    <AppLayout>
+      <Head><title>{`${w("fcTitle")} | Teganyamuhinzi`}</title></Head>
+      <div className="w-full max-w-[1600px] space-y-4 p-3 text-sm text-[#171717] md:p-6">
+        {heavyVisible && (
+          <div className="flex items-start gap-3 rounded-lg bg-[#F6D452] px-4 py-2.5 text-[#3F2E04]">
+            <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#E8B931]">
+              <Bell className="h-4 w-4" />
+            </span>
+            <p className="flex-1 text-sm font-medium leading-6">
+              {heavyText}
+              {heavyDays.length > 1 ? ` ${t("weatherWatchMore", { count: heavyDays.length - 1 })}` : ""}
+              {" "}
+              <Link href="/communications?tab=messages" className="font-semibold underline underline-offset-2">
+                {t("tellFarmers")}
+              </Link>
+            </p>
+            <button
+              type="button"
+              onClick={hideHeavy}
+              aria-label={t("weatherWatchDismiss")}
+              className="mt-0.5 rounded-full p-1 text-[#3F2E04] hover:bg-[#E8B931]"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+        {banners.map((b) => (
+          <div key={b.key} role="alert" className="flex flex-wrap items-start gap-x-3.5 gap-y-3 rounded-xl border border-[#fbc98e] bg-[#fff7ed] px-4 py-3.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#fde3c3] text-[#b45309]"><TriangleAlert className="h-5 w-5" /></div>
+            <div className="min-w-0 flex-[1_1_300px]">
+              <div className="text-base font-bold text-[#7c2d12]">{b.title}</div>
+              <div className="mt-0.5 text-sm leading-normal text-[#7c2d12]">{b.text}</div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {b.cta && (
+                <button onClick={b.cta.onClick} className="whitespace-nowrap rounded-lg bg-[#b45309] px-3 py-2 text-sm font-semibold text-white hover:bg-[#9a4508]">{b.cta.label}</button>
+              )}
+              <button onClick={() => setDismissed((x) => [...x, b.key])} aria-label={w("dismiss")} className="flex p-1.5 text-[#9a3412]"><X className="h-[18px] w-[18px]" /></button>
+            </div>
+          </div>
+        ))}
+        {/* Header */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-white px-4 py-3 shadow-sm">
+          <div className="min-w-0">
+            <h1 className="text-2xl font-bold tracking-tight text-[#147677]">{w("fcTitle")}</h1>
+            <p className="mt-0.5 text-sm text-slate-500">{subtitle}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <button
+                onClick={() => { setMenuOpen((o) => !o); setShareOpen(false) }}
+                aria-haspopup="listbox"
+                aria-expanded={menuOpen}
+                className="flex min-w-[190px] items-center justify-between gap-2 rounded-lg border border-[#cfd6dc] bg-white px-3 py-2 text-[15px] font-semibold text-slate-900"
+              >
+                <span className="flex items-center gap-2"><MapPin className="h-4 w-4 text-[#147677]" />{sector}</span>
+                <ChevronDown className="h-4 w-4 text-slate-500" />
+              </button>
+              <SectorMenu
+                open={menuOpen}
+                onClose={() => setMenuOpen(false)}
+                onPick={setSector}
+                searchPlaceholder={w("searchSectors")}
+                noMatch={(q) => w("noMatch", { q })}
+                items={WEATHER_PLACES.map((s) => {
+                  const districtKey = Object.keys(daysBySector).find((k) => isDistrictLocationName(k))
+                  const x = daysBySector[s]?.[0] ?? (isDistrictLocationName(s) && districtKey ? daysBySector[districtKey]?.[0] : undefined)
+                  return {
+                    name: s,
+                    active: s === sector,
+                    right: x ? (
+                      <span className="grid grid-cols-[24px_64px] items-center gap-2">
+                        <ConditionIcon cond={x.condition} size={18} />
+                        <span className="text-right text-sm tabular-nums text-slate-600">{x.tempMin}–{x.tempMax}°</span>
+                      </span>
+                    ) : undefined,
+                  }
+                })}
+              />
+            </div>
+            <button onClick={exportCsv} disabled={!all.length} className="flex items-center gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm font-medium text-slate-600 hover:bg-[#f9fafb] disabled:opacity-50">
+              <Download className="h-4 w-4 text-[#147677]" />{w("export")}
+            </button>
+            <div className="relative">
+              <button
+                onClick={() => { setShareOpen((o) => !o); setMenuOpen(false); setCopied(false) }}
+                disabled={!d}
+                className="flex items-center gap-2 rounded-lg bg-[#147677] px-3.5 py-2.5 text-sm font-semibold text-white hover:bg-[#0f5f60] disabled:opacity-50"
+              >
+                <MessageSquareText className="h-4 w-4" />{w("shareSms")}
+              </button>
+              {shareOpen && d && (
+                <div className="absolute right-0 top-[calc(100%+6px)] z-[1100] flex w-[340px] max-w-[calc(100vw-32px)] flex-col gap-2.5 rounded-xl border border-gray-200 bg-white p-3.5 shadow-[0_12px_32px_rgba(15,23,42,0.14)]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-slate-600">{w("smsFor", { s: sector })}</span>
+                    <button onClick={() => setShareOpen(false)} aria-label={w("dismiss")} className="text-slate-400 hover:text-slate-600"><X className="h-4 w-4" /></button>
+                  </div>
+                  <div className="rounded-[10px] bg-[#f1f5f4] p-3 text-sm leading-normal text-slate-900">{smsText}</div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button onClick={copySms} className="flex items-center gap-1.5 rounded-lg bg-[#147677] px-3 py-2 text-sm font-semibold text-white">
+                      {copied ? <Check className="h-[15px] w-[15px]" /> : <Copy className="h-[15px] w-[15px]" />}{copied ? w("copied") : w("copy")}
+                    </button>
+                  </div>
                 </div>
-                <div>
-                  <h2 className="text-2xl font-bold">{t("weatherForecast") || "Weather Forecast"}</h2>
-                  {filteredForecastData.length > 0 && (
-                    <p className="text-blue-100 text-sm">
-                      {filteredForecastData.length} {t("dayForecast") || "day forecast"}
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              {locations.length > 0 && (
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button variant="outline" className="bg-white/10 border-white/20 text-white hover:bg-white/20 backdrop-blur-sm">
-                        <MapPin className="h-4 w-4 mr-2" />
-                        <span>{selectedLocation?.name || t("selectLocation") || "Select Location"}</span>
-                        <ChevronDown className="ml-2 h-4 w-4" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent>
-                      {locations.map((location) => (
-                          <DropdownMenuItem
-                              key={location.id}
-                              onClick={() => setSelectedLocation(location)}
-                          >
-                            {location.name}
-                          </DropdownMenuItem>
-                      ))}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
               )}
             </div>
           </div>
+        </div>
 
-          
-          <div className="flex flex-wrap items-center gap-3">
-            {/* Forecast Filter Dropdown */}
-            {weatherData && weatherData.weather?.daily?.length > 7 && (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button variant="outline" className="bg-white border-slate-300 text-slate-700 hover:bg-slate-50 hover:text-slate-900 hover:border-slate-400">
-                    <Calendar className="h-4 w-4 mr-2" />
-                    {getFilterOptions().find(opt => opt.value === forecastFilter)?.label || t('filterDays') || 'Filter Days'}
-                    <ChevronDown className="ml-2 h-4 w-4" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent>
-                  {getFilterOptions().map((option) => (
-                    <DropdownMenuItem
-                      key={option.value}
-                      onClick={() => setForecastFilter(option.value as any)}
-                      className={forecastFilter === option.value ? 'bg-blue-50 text-blue-700' : 'text-slate-700'}
-                    >
-                      {option.label}
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
+        {isDown && (
+          <StateCard icon={CloudOff} tone="error" title={w("downTitle")} text={w("downFcText")} retryLabel={w("retry")} onRetry={() => weatherQ.refetch()} />
+        )}
+
+        {isLoading && <LoadingGrid label={w("loadingFc")} />}
+
+        {noData && <StateCard icon={CloudAlert} title={w("noFcTitle", { s: sector })} text={w("noFcText")} />}
+
+        {!isLoading && !isDown && (
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(640px,7.5fr)_minmax(0,6fr)] xl:items-stretch">
+            {d && (
+              <>
+                {/* Hero */}
+                <section className="order-2 flex h-full min-w-0 flex-col gap-[18px] rounded-2xl border border-gray-200 bg-white px-4 py-[18px] md:px-6 md:py-[22px]">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <div className="text-base font-semibold text-slate-900">
+                      {sector} <span className="font-medium text-slate-500">· {isToday ? `${w("today")}, ${dayMonth(d.date, lang, { long: true })}` : longDate(d)}</span>
+                    </div>
+                    {todayIdx >= 0 && !isToday && <button onClick={() => setDayIdx(todayIdx)} className="text-sm font-semibold text-[#147677] hover:underline">{w("backToday")}</button>}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-7 gap-y-4">
+                    <div className="flex shrink-0 items-center gap-4 whitespace-nowrap">
+                      <ConditionIcon cond={d.condition} size={76} strokeWidth={1.6} className="h-[60px] w-[60px] md:h-[76px] md:w-[76px]" />
+                      <div>
+                        <div className="flex items-baseline gap-1.5 tabular-nums">
+                          <span className="text-5xl font-semibold leading-none tracking-[-0.03em] text-slate-900 md:text-[56px]">{d.tempMax}°</span>
+                          <span className="text-[28px] font-medium text-slate-500">/ {d.tempMin}°</span>
+                        </div>
+                        <div className="mt-1 text-sm text-slate-500">{condLabel(d)} · {w("highLow")}</div>
+                      </div>
+                    </div>
+                    <div className="min-w-0 flex-[1_1_240px]">
+                      <div className="flex flex-wrap gap-2">
+                        <HeroChips d={d} rainLabel={rainWithMm(d)} />
+                      </div>
+                    </div>
+                  </div>
+
+                  {locQ.isLoading ? (
+                    <div className="space-y-2"><Skeleton className="h-4 w-full" /><Skeleton className="h-4 w-4/5" /></div>
+                  ) : overview ? (
+                    <p className="text-[15px] leading-relaxed text-slate-700">{overview}</p>
+                  ) : null}
+
+                  {(locQ.isLoading || locQ.isError || advice) && (
+                  <div className="flex gap-3.5 rounded-xl border border-[#d5e8e8] bg-[#eef6f6] px-[18px] py-4">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#147677] text-white"><Sprout className="h-[19px] w-[19px]" /></div>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[15px] font-bold text-[#0f5f60]">{w("farming")}</div>
+                      {locQ.isLoading ? (
+                        <div className="mt-2 space-y-2"><Skeleton className="h-4 w-full" /><Skeleton className="h-4 w-2/3" /></div>
+                      ) : advice ? (
+                        <p className="mt-1 text-[15px] leading-[1.55] text-[#12393a]">{advice}</p>
+                      ) : null}
+                      {locQ.isError && !overview && !advice && <p className="mt-2 text-[13px] text-[#3f6667]">{w("detailUnavailable")}</p>}
+                    </div>
+                  </div>
+                  )}
+
+                  <div>
+                    <button onClick={() => setDetailsOpen((o) => !o)} aria-expanded={detailsOpen} className="flex items-center gap-1.5 text-left text-sm font-semibold text-[#147677]">
+                      {detailsOpen ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}{detailsOpen ? w("hideDetails") : w("moreDetails")}
+                    </button>
+                    {detailsOpen && (
+                      <div className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(160px,1fr))] gap-2.5">
+                        {d.humidity != null && <DetailTile icon={Droplet} label={w("humidity")} value={`${Math.round(d.humidity)}%`} />}
+                        <DetailTile icon={Wind} label={w("wind")} value={`${d.windKmh} km/h`} />
+                      </div>
+                    )}
+                  </div>
+                </section>
+
+                {/* Coming days */}
+                <section className="order-1 flex h-full min-h-0 min-w-0 flex-col rounded-2xl border border-gray-200 bg-white px-2 pb-2.5 pt-[18px] md:px-4">
+                  <div className="flex shrink-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-1 px-1">
+                    <h2 className="text-[17px] font-bold text-slate-900">{w("nextDays", { n: nDays })}</h2>
+                    <span className="text-sm text-slate-500">{w("clickDay")}</span>
+                  </div>
+                  <div className={`mt-2 flex min-h-0 flex-1 flex-col overflow-x-auto pr-0.5 ${allDays ? "overflow-y-auto" : ""}`}>
+                    {shownDays.map((x) => {
+                      const sel = x.index === dayIdx
+                      return (
+                        <button
+                          key={x.iso}
+                          onClick={() => setDayIdx(x.index)}
+                          aria-pressed={sel}
+                          className={`grid min-w-[560px] items-center gap-3 rounded-[10px] border-t px-2.5 py-2 text-left text-slate-900 ${allDays ? "" : "flex-1"} ${sel ? "bg-[#eef6f6] shadow-[inset_0_0_0_1.5px_#147677]" : "hover:bg-slate-50"} ${x.index === 0 || sel || x.index === dayIdx + 1 ? "border-transparent" : "border-slate-100"} ${lang === "rw" ? "grid-cols-[108px_40px_minmax(220px,1.9fr)_24px_minmax(48px,0.7fr)_32px] md:grid-cols-[124px_44px_minmax(240px,2fr)_28px_minmax(56px,0.75fr)_36px]" : "grid-cols-[80px_40px_minmax(220px,1.9fr)_24px_minmax(48px,0.7fr)_32px] md:grid-cols-[88px_44px_minmax(240px,2fr)_28px_minmax(56px,0.75fr)_36px]"}`}
+                        >
+                          <span className="flex min-w-0 flex-col leading-tight">
+                            <span className="text-[15px] font-semibold">{dayName(x)}</span>
+                            <span className="text-[13px] text-slate-500">{dayMonth(x.date, lang)}</span>
+                          </span>
+                          <span className="flex flex-col items-center gap-px">
+                            <ConditionIcon cond={x.condition} size={24} />
+                            <span className="min-h-[14px] text-xs font-bold text-[#2563a8]">{x.rainChance}%</span>
+                          </span>
+                          <span className="whitespace-nowrap text-sm font-medium text-[#1d4f8a]">{rainWithMm(x)}</span>
+                          <span className="text-right text-[15px] tabular-nums text-slate-500">{x.tempMin}°</span>
+                          <span className="relative h-1.5 rounded-[3px] bg-[#eef1f3]">
+                            <span
+                              className="absolute inset-y-0 rounded-[3px]"
+                              style={{
+                                left: `${((x.tempMin - tMin) / span) * 100}%`,
+                                width: `${Math.max(6, ((x.tempMax - x.tempMin) / span) * 100)}%`,
+                                background: `linear-gradient(90deg,${warmRamp((x.tempMin - tMin) / span)},${warmRamp((x.tempMax - tMin) / span)})`,
+                              }}
+                            />
+                          </span>
+                          <span className="text-[15px] font-semibold tabular-nums">{x.tempMax}°</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (allDays && dayIdx >= LIST_PREVIEW) setDayIdx(0)
+                      setAllDays((open) => !open)
+                    }}
+                    aria-expanded={allDays}
+                    className="mt-auto flex w-full shrink-0 items-center justify-center gap-1.5 border-t border-slate-100 px-2.5 py-2.5 text-sm font-semibold text-[#147677] hover:underline"
+                  >
+                    {allDays ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+                    {allDays ? w("showFewer") : w("viewMoreDays")}
+                  </button>
+                </section>
+
+                {/* Next 24 hours */}
+                <section className="order-3 min-w-0 rounded-2xl border border-gray-200 bg-white px-5 py-[18px] xl:col-span-2">
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+                    <h2 className="text-[17px] font-bold text-slate-900">{w("next24", { s: sector })}</h2>
+                    <span className="text-sm text-slate-500">{w("bluePct")}</span>
+                  </div>
+                  {locQ.isLoading ? (
+                    <div className="mt-3.5 grid grid-cols-4 gap-2 sm:grid-cols-8">{Array.from({ length: 8 }).map((_, i) => <Skeleton key={i} className="h-28" />)}</div>
+                  ) : hourly.length ? (
+                    <div className="mt-3.5 grid gap-1 overflow-x-auto" style={{ gridTemplateColumns: `repeat(${hourly.length}, minmax(68px, 1fr))` }}>
+                      {hourly.map((h) => <HourSlot key={h.dt} h={h} w={w} />)}
+                    </div>
+                  ) : (
+                    <p className="mt-3 text-sm text-slate-500">{w("hourlyUnavailable")}</p>
+                  )}
+                </section>
+
+              </>
             )}
 
-            <Button
-                variant="outline"
-                onClick={handleRefresh}
-                disabled={isRefreshing || isLoading || !selectedLocation}
-                className="bg-[#147677] hover:bg-[#147677]/90 text-white hover:text-white border-[#147677]"
-            >
-              <RefreshCw className={`h-4 w-4 mr-2 ${isRefreshing ? 'animate-spin' : ''}`} />
-              {isRefreshing ? (t('updating') || 'Updating...') : (t('updateData') || 'Update Data')}
-            </Button>
-
-            <Button
-                variant="outline"
-                onClick={handleExportForecast}
-                className="bg-emerald-600 hover:bg-emerald-700 text-white hover:text-white border-emerald-600"
-                disabled={!filteredForecastData.length}
-            >
-              <Download className="mr-2 h-4 w-4" />
-              {t("exportForecast") || "Export Forecast"}
-            </Button>
-
-            <Button
-                variant="outline"
-                onClick={handleShareForecast}
-                className="bg-amber-600 hover:bg-amber-700 text-white hover:text-white border-amber-600"
-                disabled={!filteredForecastData.length}
-            >
-              <Share2 className="mr-2 h-4 w-4" />
-              {t("shareForecast") || "Share Forecast"}
-            </Button>
-          </div>
-
-          {weatherData && weatherData.weather?.daily?.length > 0 ? (
-              <>
-                <div className="grid grid-cols-1 md:grid-cols-4 lg:grid-cols-5 gap-4">
-                  
-                  <div className="lg:col-span-1 order-1">
-                    {/* Mobile horizontal scroll for filtered forecast days */}
-                    <div className="md:hidden">
-                      <ScrollArea className="w-full whitespace-nowrap">
-                        <div className="flex space-x-3 pb-4">
-                          {filteredForecastData.map((day, index) => (
-                              <Card
-                                  key={day.date}
-                                  className={`w-[120px] flex-shrink-0 cursor-pointer transition-all duration-200 border-0 shadow-md ${
-                                      activeDay === index
-                                          ? "bg-gradient-to-br from-[#147677] to-[#0f5f5f] text-white shadow-lg scale-105"
-                                          : "bg-white hover:bg-blue-50 hover:shadow-lg"
-                                  }`}
-                                  onClick={() => setActiveDay(index)}
-                              >
-                                <CardContent className="p-3 text-center">
-                                  <div className={`font-medium ${activeDay === index ? 'text-white' : 'text-slate-700'}`}>
-                                    {day.isToday ? (t('today') || 'Today') : (t(`${day.dayOfWeek}`))}
-                                  </div>
-                                  <div className={`text-xs ${activeDay === index ? 'text-blue-100' : 'text-slate-500'}`}>
-                                    {(() => {
-                                      const formattedDate = day.formattedDate;
-                                      const [month, dayNum] = formattedDate.split(' ');
-                                      const translatedMonth = t(month);
-
-                                      return `${translatedMonth} ${dayNum}`;
-                                    })()}
-                                  </div>
-                                  <div className="my-2 flex justify-center">
-                                    {getWeatherIcon(day.conditionMain, activeDay === index)}
-                                  </div>
-                                  <div className={`flex justify-center gap-2 text-sm ${activeDay === index ? 'text-white' : 'text-slate-600'}`}>
-                                    <span>{day.tempMin}°</span>
-                                    <span className="font-medium">-</span>
-                                    <span className="font-medium">{day.tempMax}°</span>
-                                  </div>
-                                  {day.rainChance > 50 && (
-                                      <div className="mt-1 flex justify-center">
-                                        <AlertCircle className={`h-4 w-4 ${activeDay === index ? 'text-amber-200' : 'text-amber-500'}`} />
-                                      </div>
-                                  )}
-                                </CardContent>
-                              </Card>
-                          ))}
-                        </div>
-                        <ScrollBar orientation="horizontal" />
-                      </ScrollArea>
-                    </div>
-
-                    {/* Desktop vertical scroll for filtered forecast days */}
-                    <div className="hidden md:block">
-                      <ScrollArea className="h-[800px]">
-                        <div className="space-y-3">
-                          {filteredForecastData.map((day, index) => (
-                              <Card
-                                  key={day.date}
-                                  className={`cursor-pointer transition-all duration-200 border-0 shadow-md ${
-                                      activeDay === index
-                                          ? "bg-gradient-to-br from-[#147677] to-[#0f5f5f] text-white shadow-lg"
-                                          : "bg-white hover:bg-blue-50 hover:shadow-lg hover:border-blue-200"
-                                  }`}
-                                  onClick={() => setActiveDay(index)}
-                              >
-                                <CardContent className="p-3">
-                                  <div className="text-center">
-                                    <div className={`font-medium text-sm ${activeDay === index ? 'text-white' : 'text-slate-700'}`}>
-                                      {day.isToday ? (t('today') || 'Today') : (t(`${day.dayOfWeek}`))}
-                                    </div>
-                                    <div className={`text-xs mb-2 ${activeDay === index ? 'text-blue-100' : 'text-slate-500'}`}>
-                                      {(() => {
-                                        const formattedDate = day.formattedDate;
-                                        const [month, dayNum] = formattedDate.split(' ');
-                                        const translatedMonth = t(month);
-
-                                        return `${translatedMonth} ${dayNum}`;
-                                      })()}
-                                    </div>
-                                    <div className="flex justify-center mb-2">
-                                      {getWeatherIcon(day.conditionMain, activeDay === index)}
-                                    </div>
-                                    <div className={`flex justify-center gap-1 text-sm ${activeDay === index ? 'text-white' : 'text-slate-600'}`}>
-                                      <span>{day.tempMin}°</span>
-                                      <span>-</span>
-                                      <span className="font-medium">{day.tempMax}°</span>
-                                    </div>
-                                    <div className={`text-xs mt-1 capitalize ${activeDay === index ? 'text-blue-100' : 'text-slate-500'}`}>
-                                      {(t(`${day.condition}`))}
-                                    </div>
-                                    {day.rainChance > 50 && (
-                                        <div className="mt-2 flex justify-center">
-                                          <AlertCircle className={`h-4 w-4 ${activeDay === index ? 'text-amber-200' : 'text-amber-500'}`} />
-                                        </div>
-                                    )}
-                                  </div>
-                                </CardContent>
-                              </Card>
-                          ))}
-                        </div>
-                      </ScrollArea>
-                    </div>
-                  </div>
-
-                  
-                  <div className="md:col-span-3 lg:col-span-4 order-2">
-                    <Card className="border-0 shadow-xl">
-                      <CardHeader className="bg-gradient-to-r from-slate-50 via-blue-50/50 to-slate-50 border-b border-slate-200/50">
-                        <div className="flex items-center justify-between">
-                          <div>
-                            <CardTitle className="text-slate-900">
-                              {filteredForecastData[activeDay]?.isToday
-                                  ? (t('today') || 'Today')
-                                  : (t(`${filteredForecastData[activeDay]?.dayOfWeek}`))
-                              }
-                            </CardTitle>
-                            <CardDescription className="text-slate-600">
-                              {(() => {
-                                const formattedDate = filteredForecastData[activeDay]?.formattedDate;
-                                if (!formattedDate) return '';
-                                const [month, day] = formattedDate.split(' ');
-                                const translatedMonth = t(month);
-
-                                return `${translatedMonth} ${day}`;
-                              })()}
-                              - {selectedLocation?.name}
-                            </CardDescription>
-                          </div>
-                          <div className="flex space-x-2">
-                            <Button
-                                variant="outline"
-                                size="icon"
-                                disabled={activeDay === 0}
-                                onClick={() => setActiveDay((prev) => Math.max(0, prev - 1))}
-                                className="border-slate-300 hover:bg-slate-50 hover:border-slate-400"
-                            >
-                              <ChevronLeft className="h-4 w-4 text-slate-600" />
-                            </Button>
-                            <Button
-                                variant="outline"
-                                size="icon"
-                                disabled={activeDay === (weatherData?.weather?.daily?.length || 0) - 1}
-                                onClick={() => setActiveDay((prev) => Math.min((weatherData?.weather?.daily?.length || 0) - 1, prev + 1))}
-                                className="border-slate-300 hover:bg-slate-50 hover:border-slate-400"
-                            >
-                              <ChevronRight className="h-4 w-4 text-slate-600" />
-                            </Button>
-                          </div>
-                        </div>
-                      </CardHeader>
-
-                      <CardContent className="space-y-6 p-6">
-                        
-                        <div className="flex flex-col md:flex-row justify-between items-center gap-6">
-                          <div className="flex items-center">
-                            <div className="text-blue-500 mr-6">
-                              {getWeatherIcon(filteredForecastData[activeDay]?.conditionMain)}
-                            </div>
-                            <div>
-                              <div className="text-4xl font-bold text-slate-900">
-                                {filteredForecastData[activeDay]?.tempMax}°C
-                              </div>
-                              <div className="text-sm text-slate-500">
-                                {t("lowTemp") || "Low"}: {filteredForecastData[activeDay]?.tempMin}°C
-                              </div>
-                              <div className="text-sm text-slate-600 capitalize mt-1">
-                                {(t(`${filteredForecastData[activeDay]?.condition}`))}
-                              </div>
-                            </div>
-                          </div>
-
-                          
-                          <div className="grid grid-cols-2 md:grid-cols-4 gap-x-6 gap-y-4">
-                            <div className="flex items-center gap-2 p-3 bg-gradient-to-br from-blue-50/80 to-blue-100/80 rounded-xl border border-blue-200/50 hover:shadow-md transition-shadow">
-                              <CloudRain className="h-5 w-5 text-blue-600" />
-                              <div>
-                                <div className="text-sm text-slate-700 font-medium">{t("precipitation") || "Precipitation"}</div>
-                                <div className="font-semibold text-slate-900">
-                                  {filteredForecastData[activeDay]?.rainChance}%
-                                </div>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-2 p-3 bg-gradient-to-br from-slate-50/80 to-slate-100/80 rounded-xl border border-slate-200/50 hover:shadow-md transition-shadow">
-                              <Wind className="h-5 w-5 text-slate-600" />
-                              <div>
-                                <div className="text-sm text-slate-700 font-medium">{t("wind") || "Wind"}</div>
-                                <div className="font-semibold text-slate-900">
-                                  {filteredForecastData[activeDay]?.windSpeed} km/h
-                                </div>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-2 p-3 bg-gradient-to-br from-sky-50/80 to-sky-100/80 rounded-xl border border-sky-200/50 hover:shadow-md transition-shadow">
-                              <Droplets className="h-5 w-5 text-sky-600" />
-                              <div>
-                                <div className="text-sm text-slate-700 font-medium">{t("humidity") || "Humidity"}</div>
-                                <div className="font-semibold text-slate-900">
-                                  {filteredForecastData[activeDay]?.humidity}%
-                                </div>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-2 p-3 bg-gradient-to-br from-amber-50/80 to-amber-100/80 rounded-xl border border-amber-200/50 hover:shadow-md transition-shadow">
-                              <Sun className="h-5 w-5 text-amber-600" />
-                              <div>
-                                <div className="text-sm text-slate-700 font-medium">{t("uvIndex") || "UV Index"}</div>
-                                <div className="font-semibold text-slate-900">
-                                  {filteredForecastData[activeDay]?.uvIndex}
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-
-                        
-                        <div>
-                          <h3 className="font-semibold mb-4 text-slate-800 text-lg">{t("weatherInsights") || "Weather Insights"}</h3>
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                            <Card className="border-0 shadow-md bg-gradient-to-br from-emerald-50/80 to-emerald-100/80 border-l-4 border-l-emerald-500 hover:shadow-lg transition-shadow">
-                              <CardHeader className="pb-3">
-                                <CardTitle className="text-base text-slate-900">{t("overview") || "Overview"}</CardTitle>
-                              </CardHeader>
-                              <CardContent>
-                                <p className="text-sm mb-4 text-slate-700 leading-relaxed">
-                                  {filteredForecastData[activeDay]?.overview}
-                                </p>
-                                <div className="space-y-3">
-                                  <div className="flex items-center gap-2">
-                                    <Badge variant="outline" className="bg-emerald-100 text-emerald-700 border-emerald-300">
-                                      {t("soilCondition") || "Soil Condition"}: {filteredForecastData[activeDay]?.soilCondition}
-                                    </Badge>
-                                  </div>
-                                  {(filteredForecastData[activeDay]?.rainAmount || 0) > 0 && (
-                                      <div className="flex items-center gap-2">
-                                        <Badge variant="secondary" className="bg-blue-100 text-blue-700 border-blue-300">
-                                          {t("expectedRainfall") || "Expected Rainfall"}: {filteredForecastData[activeDay]?.rainAmount}mm
-                                        </Badge>
-                                      </div>
-                                  )}
-                                </div>
-                              </CardContent>
-                            </Card>
-
-                            <Card className="border-0 shadow-md bg-gradient-to-br from-blue-50/80 to-sky-50/80 border-l-4 border-l-blue-500 hover:shadow-lg transition-shadow">
-                              <CardHeader className="pb-3">
-                                <CardTitle className="text-base text-slate-900">{t("farmingRecommendation") || "Farming Recommendation"}</CardTitle>
-                              </CardHeader>
-                              <CardContent>
-                                <p className="text-sm mb-4 text-slate-700 leading-relaxed">
-                                  {filteredForecastData[activeDay]?.farmingRecommendation}
-                                </p>
-                                <div className="space-y-3 text-sm">
-                                  <div className="flex justify-between p-2 bg-white rounded-lg">
-                                    <span className="text-slate-600">{t("windDirection") || "Wind Direction"}:</span>
-                                    <span className="font-medium capitalize text-slate-800">
-                                      {filteredForecastData[activeDay]?.windDirection}
-                                    </span>
-                                  </div>
-                                  <div className="flex justify-between p-2 bg-white rounded-lg">
-                                    <span className="text-slate-600">{t("windStrength") || "Wind Strength"}:</span>
-                                    <span className="font-medium capitalize text-slate-800">
-                                      {filteredForecastData[activeDay]?.windStrength}
-                                    </span>
-                                  </div>
-                                  <div className="flex justify-between p-2 bg-white rounded-lg">
-                                    <span className="text-slate-600">{t("rainChance") || "Rain Chance"}:</span>
-                                    <span className="font-medium text-slate-800">
-                                      {filteredForecastData[activeDay]?.rainChance || 'Unknown'}%
-                                    </span>
-                                  </div>
-                                  <div className="flex justify-between p-2 bg-white rounded-lg">
-                                    <span className="text-slate-600">{t("rainPrediction") || "Rain Prediction"}:</span>
-                                    <span className="font-medium text-slate-800">
-                                      {filteredForecastData[activeDay]?.rainPrediction?.confidence || 'Unknown'}
-                                    </span>
-                                  </div>
-                                  {filteredForecastData[activeDay]?.extremeWeatherConditions && (
-                                      <div className="mt-3">
-                                        <span className="text-xs text-slate-500 font-medium">{t("conditions") || "Conditions"}:</span>
-                                        <div className="flex flex-wrap gap-1 mt-2">
-                                          {filteredForecastData[activeDay]?.extremeWeatherConditions.map((condition, index) => (
-                                              <Badge key={index} variant="outline" className="text-xs bg-amber-50 text-amber-700 border-amber-300">
-                                                {condition}
-                                              </Badge>
-                                          ))}
-                                        </div>
-                                      </div>
-                                  )}
-                                </div>
-                              </CardContent>
-                            </Card>
-                          </div>
-                        </div>
-
-                        {/* Rain Timing Display (only for today) - calculated from hourly data */}
-                        {filteredForecastData[activeDay]?.isToday && filteredForecastData[activeDay]?.hourly && filteredForecastData[activeDay].hourly.length > 0 && (
-                            <div className="mt-6">
-                                <RainTimingDisplay hourly={filteredForecastData[activeDay].hourly} />
-                            </div>
-                        )}
-
-                        {/* Hourly Forecast Display (only for today) */}
-                        {filteredForecastData[activeDay]?.isToday && filteredForecastData[activeDay]?.hourly && filteredForecastData[activeDay].hourly.length > 0 && (
-                            <div className="mt-6">
-                                <HourlyForecastDisplay hourly={filteredForecastData[activeDay].hourly} />
-                            </div>
-                        )}
-
-                        
-                        {weatherData.weather.alerts && weatherData.weather.alerts.length > 0 && (
-                            <div>
-                              <h3 className="font-semibold mb-4 text-slate-800 text-lg">{t("weatherAlerts") || "Weather Alerts"}</h3>
-                              <div className="space-y-3">
-                                {weatherData.weather.alerts.map((alert) => (
-                                    <div
-                                        key={alert.id}
-                                        className="rounded-xl bg-gradient-to-r from-amber-50 to-orange-50 border border-amber-200 p-4 shadow-md"
-                                    >
-                                      <div className="flex items-start gap-3">
-                                        <AlertCircle className="h-5 w-5 mt-0.5 flex-shrink-0 text-amber-600" />
-                                        <div>
-                                          <p className="font-medium text-amber-900">{alert.title || t('weatherAlert') || 'Weather Alert'}</p>
-                                          <p className="text-sm mt-2 text-amber-800 leading-relaxed">
-                                            {alert.message || alert.description || t('checkWeatherConditions') || 'Check weather conditions'}
-                                          </p>
-                                        </div>
-                                      </div>
-                                    </div>
-                                ))}
-                              </div>
-                            </div>
-                        )}
-                      </CardContent>
-                    </Card>
-                  </div>
+            {/* Sector map */}
+            <section className="order-4 min-w-0 rounded-2xl border border-gray-200 bg-white px-5 py-[18px] xl:col-span-2">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <h2 className="text-[17px] font-bold text-slate-900">{w("allSectors", { d: d ? (isToday ? w("today") : longDate(d)) : "" })}</h2>
+                <div role="radiogroup" className="inline-grid grid-cols-2 rounded-[9px] border border-gray-200 bg-gray-100 p-[3px]">
+                  {(["rain", "temp"] as const).map((m) => (
+                    <button key={m} role="radio" aria-checked={metric === m} onClick={() => setMetric(m)} className={`rounded-md px-3 py-1.5 text-sm font-medium ${metric === m ? "bg-[#147677] text-white" : "text-slate-600"}`}>
+                      {w(m)}
+                    </button>
+                  ))}
                 </div>
-              </>
-          ) : (
-              /* Empty state for no data or errors */
-              renderEmptyState()
-          )}
-
-          
-          <div className="text-center p-6 bg-gradient-to-r from-slate-50 to-blue-50 rounded-xl border border-slate-200">
-            <p className="text-xs text-slate-500">
-              {t("forecastDisclaimer") || "Weather forecasts are estimates and may vary from actual conditions."}
-            </p>
+              </div>
+              {rankSentence && <p className="mb-3 mt-1.5 text-[15px] leading-normal text-slate-700">{rankSentence}</p>}
+              <div className="relative z-0 h-[300px] overflow-hidden rounded-[10px] md:h-[380px]">
+                {sectorsGeo.isError ? (
+                  <div className="flex h-full items-center justify-center bg-[#e9eef2] p-4 text-center text-sm text-slate-500">{w("mapUnavailable")}</div>
+                ) : !sectorsGeo.data?.features?.length ? (
+                  <div className="h-full w-full animate-pulse bg-[#e9eef2]" />
+                ) : (
+                  <WeatherMap
+                    sectors={sectorsGeo.data}
+                    district={districtGeo.data ?? null}
+                    fills={mapFills}
+                    labels={mapLabels}
+                    selected={sector}
+                    onSelect={setSector}
+                    popupHtml={popupHtml}
+                  />
+                )}
+              </div>
+              <div className="mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1.5 text-[13px] text-slate-600">
+                {legend.map((l, i) => (
+                  <span key={i} className="inline-flex items-center gap-1.5">
+                    <span className="h-[11px] w-4 rounded-sm border border-black/10" style={{ background: l.color }} />{l.label}
+                  </span>
+                ))}
+              </div>
+              <p className="mt-1.5 text-[13px] text-slate-500">{w("clickMap")}</p>
+            </section>
           </div>
-        </div>
-      </AppLayout>
-  );
-};
+        )}
+      </div>
+    </AppLayout>
+  )
+}
 
-export default Forecasts;
+type W = (key: string, params?: Record<string, string | number>) => string
+
+function HeroChips({ d, rainLabel }: { d: Day; rainLabel: string }) {
+  const chips: { icon: LucideIcon; text: string }[] = [
+    { icon: Umbrella, text: `${d.rainChance}%` },
+    { icon: Droplets, text: rainLabel },
+  ]
+  return (
+    <>
+      {chips.map((c) => (
+        <span key={c.text} className="inline-flex items-center gap-1.5 rounded-full bg-[#eef3f8] px-[11px] py-1.5 text-sm font-semibold text-[#1d4f8a]">
+          <c.icon className="h-[15px] w-[15px]" />{c.text}
+        </span>
+      ))}
+    </>
+  )
+}
+
+function DetailTile({ icon: Icon, label, value }: { icon: LucideIcon; label: string; value: string }) {
+  return (
+    <div className="rounded-[10px] border border-gray-200 p-3">
+      <div className="flex items-center gap-1.5 text-sm text-slate-500"><Icon className="h-[15px] w-[15px]" />{label}</div>
+      <div className="mt-1 text-2xl font-semibold tabular-nums text-slate-900">{value}</div>
+    </div>
+  )
+}
+
+function HourSlot({ h, w }: { h: HourlyForecast; w: W }) {
+  const hour = kigaliHour(h.dt)
+  const pop = Math.round((h.pop ?? 0) * 100)
+  const sub = hour === 6 ? w("morning") : hour === 12 ? w("midday") : hour === 18 ? w("evening") : hour === 0 ? w("night") : ""
+  const night = hour >= 18 || hour < 6
+  return (
+    <div className="flex flex-col items-center gap-1.5 rounded-[10px] px-1 py-2.5 text-center">
+      <span className="text-sm font-semibold text-slate-600">{`${String(hour).padStart(2, "0")}:00`}</span>
+      <span className="min-h-[15px] text-xs text-slate-500">{sub}</span>
+      <ConditionIcon cond={conditionOf(h.weather?.[0]?.main, h.weather?.[0]?.description)} night={night} size={26} />
+      <span className="text-sm font-semibold tabular-nums text-[#2563a8]">{pop}%</span>
+      <span className="text-[19px] font-semibold tabular-nums text-slate-900">{Math.round(h.temp)}°</span>
+    </div>
+  )
+}
+
+function LoadingGrid({ label }: { label: string }) {
+  return (
+    <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(640px,7.5fr)_minmax(0,6fr)]" aria-busy aria-label={label}>
+      <div className="order-1 flex flex-col gap-2 rounded-2xl border border-gray-200 bg-white px-4 py-4">
+        <Skeleton className="mb-1 h-5 w-36" />
+        {Array.from({ length: 6 }).map((_, i) => <Skeleton key={i} className="h-12 w-full rounded-[10px]" />)}
+      </div>
+      <div className="order-2 flex flex-col gap-4 rounded-2xl border border-gray-200 bg-white px-6 py-5">
+        <Skeleton className="h-5 w-48" />
+        <div className="flex items-center gap-4">
+          <Skeleton className="h-16 w-16 rounded-full" />
+          <Skeleton className="h-12 w-32" />
+        </div>
+        <Skeleton className="h-4 w-full" />
+        <Skeleton className="h-4 w-4/5" />
+        <Skeleton className="h-20 w-full rounded-xl" />
+      </div>
+      <Skeleton className="h-[280px] rounded-2xl xl:col-span-2" />
+    </div>
+  )
+}
+
+export default Forecasts

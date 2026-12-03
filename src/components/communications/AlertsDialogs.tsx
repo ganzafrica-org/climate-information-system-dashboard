@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
   Dialog, 
   DialogContent, 
@@ -28,19 +28,21 @@ import {
   AlertTriangle,
   Info,
   FileText,
-  Activity,
-  Users,
   Loader2
 } from 'lucide-react';
 import { useLanguage } from '@/i18n';
 import { toast } from 'sonner';
+import { devError, devLog } from '@/lib/dev-log';
 import api from '@/lib/api';
+import { isPlaceholderSms } from '@/lib/alertMessage';
+import { fetchFarmerSmsForAlert } from '@/lib/farmerSms';
 
 // Alert Interface
 interface Alert {
   id: number;
   type: string;
   message: string;
+  farmerSms?: string;
   messageLength: number;
   messageSegments: number;
   isSent: boolean;
@@ -53,7 +55,7 @@ interface Alert {
   targetAudience?: string;
   deliveryMethod?: string;
   recipientCount?: number;
-  status?: 'draft' | 'scheduled' | 'sent' | 'failed';
+  status?: 'draft' | 'scheduled' | 'sent' | 'failed' | 'pending';
 }
 
 interface ViewAlertDialogProps {
@@ -74,12 +76,42 @@ export function ViewAlertDialog({
   onDelete 
 }: ViewAlertDialogProps) {
   const { t } = useLanguage();
+  const [displayMessage, setDisplayMessage] = useState('');
+  const [isLoadingMessage, setIsLoadingMessage] = useState(false);
+
+  useEffect(() => {
+    if (!open || !alert) {
+      setDisplayMessage('');
+      setIsLoadingMessage(false);
+      return;
+    }
+
+    const existing = alert.farmerSms && !isPlaceholderSms(alert.farmerSms) ? alert.farmerSms : '';
+    setDisplayMessage(existing);
+    setIsLoadingMessage(!existing);
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const msg = await fetchFarmerSmsForAlert(alert.id);
+        if (!cancelled && msg) setDisplayMessage(msg);
+      } catch {
+        // Keep any SMS already loaded from the table.
+      } finally {
+        if (!cancelled) setIsLoadingMessage(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, alert]);
 
   if (!alert) return null;
 
   const handleCopyMessage = () => {
-    const messageText = typeof alert.message === 'string' ? alert.message : 'No message content';
-    navigator.clipboard.writeText(messageText);
+    if (!displayMessage) return;
+    navigator.clipboard.writeText(displayMessage);
     toast.success(t('messageCopied') || 'Message copied to clipboard');
   };
 
@@ -127,9 +159,10 @@ export function ViewAlertDialog({
     switch (status?.toLowerCase()) {
       case 'sent': return <CheckCircle className="h-4 w-4 text-green-500" />;
       case 'scheduled': return <Clock className="h-4 w-4 text-[#147677]" />;
-      case 'draft': return <FileText className="h-4 w-4 text-gray-500" />;
+      case 'draft': return <FileText className="h-4 w-4 text-[#147677]" />;
+      case 'pending': return <Clock className="h-4 w-4 text-[#147677]" />;
       case 'failed': return <XCircle className="h-4 w-4 text-red-500" />;
-      default: return <FileText className="h-4 w-4 text-gray-500" />;
+      default: return <FileText className="h-4 w-4 text-[#147677]" />;
     }
   };
 
@@ -138,12 +171,13 @@ export function ViewAlertDialog({
       case 'sent': return 'default';
       case 'scheduled': return 'secondary';
       case 'draft': return 'outline';
+      case 'pending': return 'outline';
       case 'failed': return 'destructive';
       default: return 'outline';
     }
   };
 
-  const currentStatus = alert.status || (alert.isSent ? 'sent' : 'draft');
+  const currentStatus: 'draft' | 'scheduled' | 'sent' | 'failed' | 'pending' = (alert.status as 'draft' | 'scheduled' | 'sent' | 'failed' | 'pending' | undefined) || (alert.isSent ? 'sent' : 'draft');
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -151,7 +185,7 @@ export function ViewAlertDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             {getPriorityIcon(alert.priority)}
-            {t('alertDetails')} #{alert.id}
+            {t('alertDetails')}
           </DialogTitle>
           <DialogDescription>
             {t('viewAlertInformation')}
@@ -183,16 +217,28 @@ export function ViewAlertDialog({
               </div>
               <div className="flex items-center gap-2 text-muted-foreground mt-1">
                 <Calendar className="h-4 w-4 text-[#147677]" />
-                <span>{t('createdOn')} {new Date(alert.createdAt).toLocaleDateString()}</span>
+                <span>{t('created')} {new Date(alert.createdAt).toLocaleDateString()}</span>
                 <Clock className="h-4 w-4 ml-2 text-[#147677]" />
                 <span>{new Date(alert.createdAt).toLocaleTimeString()}</span>
               </div>
             </div>
             <div className="flex flex-col gap-2">
-              <Badge variant={getPriorityColor(alert.priority)}>
+              <Badge 
+                variant={getPriorityColor(alert.priority)}
+                className={
+                  alert.priority === 'medium' || alert.priority === 'low'
+                    ? 'border-[#147677] text-[#147677]' : ''
+                }
+              >
                 {alert.priority || 'medium'} priority
               </Badge>
-              <Badge variant={getStatusColor(currentStatus)} className="flex items-center gap-1">
+              <Badge 
+                variant={getStatusColor(currentStatus)} 
+                className={`flex items-center gap-1 ${
+                  currentStatus === 'draft' || currentStatus === 'pending' || currentStatus === 'scheduled'
+                    ? 'border-[#147677] text-[#147677]' : ''
+                }`}
+              >
                 {getStatusIcon(currentStatus)}
                 {currentStatus}
               </Badge>
@@ -208,137 +254,39 @@ export function ViewAlertDialog({
                 <MessageSquare className="h-4 w-4 text-[#147677]" />
                 {t('alertMessage')}
               </h3>
-              <Button variant="outline" size="sm" onClick={handleCopyMessage} className="border-[#147677] text-[#147677] hover:bg-[#147677]/10">
-                <Copy className="h-4 w-4 mr-2" />
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleCopyMessage}
+                disabled={!displayMessage}
+                className="border-[#147677] text-[#147677] hover:bg-[#147677]/10"
+              >
+                <Copy className="h-4 w-4 mr-2 text-[#147677]" />
                 {t('copy')}
               </Button>
             </div>
-            <div className="bg-[#147677]/10 rounded-lg p-4 border border-[#147677]/30">
-              <p className="text-sm leading-relaxed">
-                {typeof alert.message === 'string' ? alert.message : 'No message content available'}
-              </p>
+            <div className="bg-[#147677]/10 rounded-lg p-4 border border-[#147677]/30 min-h-[72px]">
+              {isLoadingMessage ? (
+                <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  {t('loading')}
+                </div>
+              ) : (
+                <p className={`text-sm leading-relaxed whitespace-pre-wrap ${displayMessage ? '' : 'text-slate-400'}`}>
+                  {displayMessage || t('notSentYet')}
+                </p>
+              )}
             </div>
           </div>
-
-          {/* Details Grid */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            {/* Message Details */}
-            <div>
-              <h4 className="font-bold mb-3 flex items-center gap-2">
-                <FileText className="h-4 w-4 text-[#147677]" />
-                {t('messageDetails')}
-              </h4>
-              <div className="space-y-3 text-sm">
-                <div className="flex justify-between items-center p-2 bg-[#147677]/10 rounded border border-[#147677]/30">
-                  <span className="text-muted-foreground">{t('messageLength')}:</span>
-                  <span className="font-medium">{alert.messageLength} characters</span>
-                </div>
-                <div className="flex justify-between items-center p-2 bg-[#147677]/10 rounded border border-[#147677]/30">
-                  <span className="text-muted-foreground">{t('segments')}:</span>
-                  <span className="font-medium">{alert.messageSegments}</span>
-                </div>
-                <div className="flex justify-between items-center p-2 bg-[#147677]/10 rounded border border-[#147677]/30">
-                  <span className="text-muted-foreground">{t('alertId')}:</span>
-                  <span className="font-medium">#{alert.id}</span>
-                </div>
-                {alert.targetAudience && (
-                  <div className="flex justify-between items-center p-2 bg-[#147677]/10 rounded border border-[#147677]/30">
-                    <span className="text-muted-foreground">{t('targetAudience')}:</span>
-                    <span className="font-medium">{alert.targetAudience}</span>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Delivery Info */}
-            <div>
-              <h4 className="font-bold mb-3 flex items-center gap-2">
-                <Activity className="h-4 w-4 text-[#147677]" />
-                {t('deliveryInfo')}
-              </h4>
-              <div className="space-y-3 text-sm">
-                <div className="flex justify-between items-center p-2 bg-[#147677]/10 rounded border border-[#147677]/30">
-                  <span className="text-muted-foreground">{t('status')}:</span>
-                  <Badge variant={getStatusColor(currentStatus)} className="flex items-center gap-1">
-                    {getStatusIcon(currentStatus)}
-                    {currentStatus}
-                  </Badge>
-                </div>
-                {alert.sentAt ? (
-                  <div className="flex justify-between items-center p-2 bg-[#147677]/10 rounded border border-[#147677]/30">
-                    <span className="text-muted-foreground">{t('sentAt')}:</span>
-                    <span className="font-medium">{new Date(alert.sentAt).toLocaleString()}</span>
-                  </div>
-                ) : (
-                  <div className="flex justify-between items-center p-2 bg-[#147677]/10 rounded border border-[#147677]/30">
-                    <span className="text-muted-foreground">{t('status')}:</span>
-                    <span className="font-medium">{t('pending')}</span>
-                  </div>
-                )}
-                <div className="flex justify-between items-center p-2 bg-[#147677]/10 rounded border border-[#147677]/30">
-                  <span className="text-muted-foreground">{t('location')}:</span>
-                  <span className="font-medium">
-                    {typeof alert.location === 'object' && alert.location !== null 
-                      ? alert.location.name 
-                      : (alert.location || 'Unknown Location')}
-                  </span>
-                </div>
-                {alert.recipientCount && (
-                  <div className="flex justify-between items-center p-2 bg-[#147677]/10 rounded border border-[#147677]/30">
-                    <span className="text-muted-foreground">{t('recipients')}:</span>
-                    <span className="font-medium flex items-center gap-1">
-                      <Users className="h-3 w-3 text-[#147677]" />
-                      {alert.recipientCount}
-                    </span>
-                  </div>
-                )}
-                {alert.deliveryMethod && (
-                  <div className="flex justify-between items-center p-2 bg-[#147677]/10 rounded border border-[#147677]/30">
-                    <span className="text-muted-foreground">{t('deliveryMethod')}:</span>
-                    <span className="font-medium">{alert.deliveryMethod}</span>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Timeline */}
-          {alert.updatedAt && (
-            <>
-              <Separator />
-              <div>
-                <h4 className="font-bold mb-3 flex items-center gap-2">
-                  <Clock className="h-4 w-4 text-[#147677]" />
-                  {t('timeline')}
-                </h4>
-                <div className="space-y-2">
-                  <div className="flex items-center gap-3 text-sm">
-                    <div className="w-2 h-2 bg-[#147677] rounded-full"></div>
-                    <span className="text-muted-foreground">
-                      {t('created')}: {new Date(alert.createdAt).toLocaleString()}
-                    </span>
-                  </div>
-                  {alert.updatedAt !== alert.createdAt && (
-                    <div className="flex items-center gap-3 text-sm">
-                      <div className="w-2 h-2 bg-[#147677] rounded-full"></div>
-                      <span className="text-muted-foreground">
-                        {t('updated')}: {new Date(alert.updatedAt).toLocaleString()}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </>
-          )}
 
           {/* Action Buttons */}
           <div className="flex gap-2 pt-4">
             {!alert.isSent && onSend && (
               <Button
                 onClick={handleSendAlert}
-                className="flex-1 bg-blue-600 hover:bg-blue-700 text-white"
+                className="flex-1 bg-[#147677] hover:bg-[#147677]/90 text-white"
               >
-                <Send className="h-4 w-4 mr-2" />
+                <Send className="h-4 w-4 mr-2 text-white" />
                 {t('sendToFarmers')}
               </Button>
             )}
@@ -346,9 +294,9 @@ export function ViewAlertDialog({
               <Button
                 variant="outline"
                 onClick={handleEditAlert}
-                className="border-blue-600 text-blue-600 hover:bg-blue-50"
+                className="border-[#147677] text-[#147677] hover:bg-[#147677]/10"
               >
-                <Edit className="h-4 w-4 mr-2" />
+                <Edit className="h-4 w-4 mr-2 text-[#147677]" />
                 {t('editAlert')}
               </Button>
             )}
@@ -423,12 +371,17 @@ export function EditAlertDialog({
         deliveryMethod: formData.deliveryMethod
       };
 
+      devLog('Updating alert with data:', updateData);
+
       const response = await api.put(`/api/weather/alerts/${alert.id}/update`, updateData);
+
+      devLog('Update response:', response);
 
       toast.success(t('alertUpdatedSuccessfully') || 'Alert updated successfully');
       onSuccess();
       onOpenChange(false);
     } catch (error: any) {
+      devError('Failed to update alert:', error);
       const errorMessage = error.response?.data?.message || error.message || 'Failed to update alert';
       toast.error(errorMessage);
     } finally {
@@ -461,9 +414,9 @@ export function EditAlertDialog({
         <form onSubmit={handleSubmit} className="space-y-6">
           {/* Alert Type */}
           <div className="space-y-2">
-            <Label htmlFor="type" className="text-blue-600 font-medium">{t('alertType') || 'Alert Type'}</Label>
+            <Label htmlFor="type" className="text-[#147677] font-medium">{t('alertType') || 'Alert Type'}</Label>
             <Select value={formData.type} onValueChange={(value) => handleInputChange('type', value)}>
-              <SelectTrigger className="border-blue-300 focus:border-blue-600">
+              <SelectTrigger className="border-[#147677]/50 focus:border-[#147677]">
                 <SelectValue placeholder={t('selectAlertType') || 'Select alert type'} />
               </SelectTrigger>
               <SelectContent>
@@ -573,7 +526,7 @@ export function EditAlertDialog({
                 </>
               ) : (
                 <>
-                  <Edit className="h-4 w-4 mr-2" />
+                  <Edit className="h-4 w-4 mr-2 text-white" />
                   {t('updateAlert') || 'Update Alert'}
                 </>
               )}

@@ -1,43 +1,70 @@
-import React, { useState, useEffect } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { NextPage } from "next";
 import Head from "next/head";
-import { useRouter } from "next/router";
 import { AppLayout } from "@/components/layout/AppLayout";
 import { useLanguage } from "@/i18n";
 import { useAuth } from "@/hooks/useAuth";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
+import { DataTable } from "@/components/ui/table";
+import { Pagination } from "@/components/ui/pagination";
 import {
-  ArrowUpDown, ChevronDown, Download, Edit, Loader2, MapPin, MessageSquare,
-  MoreHorizontal, Phone, Plus, Search, Trash, Upload, User, ChevronLeft, ChevronRight,
-  ChevronsLeft, ChevronsRight
+  Download, Edit, MapPin,
+  MoreHorizontal, Search, Trash, Upload, User
 } from "lucide-react";
 import { toast } from "sonner";
 import api from "@/lib/api";
 import { CreateFarmerDialog, ViewFarmerDialog, EditFarmerDialog, ImportFarmersDialog } from "@/components/farmers/dialogs";
 import {
-  Farmer, Location, FarmersResponse, LocationsResponse, ApiResponse, FarmerFilters
+  Farmer, Location, FarmersResponse, LocationsResponse, ApiResponse
 } from "@/types/farmer";
+import {
+  canImportFarmers,
+  canManageFarmers,
+  farmerLocationsForUser,
+  isSectorAgronomist,
+  locationDisplayName,
+  sortLocationsDistrictFirst,
+} from "@/lib/assignment";
+
+const PAGE_SIZE = 10;
+
+function unwrapRecords<T>(response: unknown, key: string): T[] {
+  const body = response as Record<string, any> | null;
+  const nested = body?.data?.data ?? body?.data ?? body;
+  const list = nested?.[key] ?? (Array.isArray(nested) ? nested : []);
+  return Array.isArray(list) ? list : [];
+}
+
+function farmerInLocation(farmer: Farmer, locationName: string, location?: Location) {
+  if (farmer.locations?.some((item) => item.name === locationName || (location && item.id === location.id))) {
+    return true;
+  }
+  if (!location) return false;
+  return String(farmer.locationIds || "")
+    .split(",")
+    .map((id) => id.trim())
+    .includes(String(location.id));
+}
 
 const Farmers: NextPage = () => {
   const { t } = useLanguage();
-  const { user, isAuthenticated } = useAuth();
-  const router = useRouter();
+  const { user, isAuthenticated, isLoading: authLoading } = useAuth();
+  const didApplyDefaultLocation = useRef(false);
 
-  const [farmers, setFarmers] = useState<Farmer[]>([]);
+  const [allFarmers, setAllFarmers] = useState<Farmer[]>([]);
   const [locations, setLocations] = useState<Location[]>([]);
   const [selectedLocation, setSelectedLocation] = useState<string>("all");
   const [searchTerm, setSearchTerm] = useState("");
   const [selectedFarmer, setSelectedFarmer] = useState<number | null>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const [totalCount, setTotalCount] = useState(0);
-  
+
   const [currentPage, setCurrentPage] = useState(1);
-  const [limit, setLimit] = useState(10);
+  const [listVersion, setListVersion] = useState(0);
 
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [viewDialogOpen, setViewDialogOpen] = useState(false);
@@ -47,143 +74,105 @@ const Farmers: NextPage = () => {
 
   const [isExporting, setIsExporting] = useState(false);
 
-  // Allow all authenticated users to view farmers; admin will still control mutations
-  useEffect(() => {
-    // no-op: viewing is allowed for all authenticated users
-  }, [isAuthenticated, user, router, t]);
+  const canEditFarmers = canManageFarmers(user);
+  const showImport = canImportFarmers(user);
+  const sectorOnly = isSectorAgronomist(user);
+  const farmerLocations = useMemo(
+    () => farmerLocationsForUser(user, locations),
+    [user, locations]
+  );
 
   useEffect(() => {
     fetchLocations();
   }, []);
 
   useEffect(() => {
-    if (isAuthenticated) {
-      fetchFarmers();
+    if (authLoading || didApplyDefaultLocation.current) return;
+    if (sectorOnly && user?.sectorName) {
+      setSelectedLocation(user.sectorName);
+      didApplyDefaultLocation.current = true;
     }
-  }, [selectedLocation, searchTerm, currentPage, limit, isAuthenticated]);
+  }, [authLoading, sectorOnly, user?.sectorName]);
+
+  const filteredFarmers = useMemo(() => {
+    const location = locations.find((item) => item.name === selectedLocation);
+    const query = searchTerm.trim().toLowerCase();
+    return allFarmers.filter((farmer) => {
+      if (selectedLocation !== "all" && !farmerInLocation(farmer, selectedLocation, location)) {
+        return false;
+      }
+      if (!query) return true;
+      const haystack = [
+        farmer.name,
+        farmer.phone,
+        ...(farmer.locations || []).map((item) => item.name),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return haystack.includes(query);
+    });
+  }, [allFarmers, locations, selectedLocation, searchTerm]);
+
+  const totalCount = filteredFarmers.length;
+  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
+  const page = Math.min(currentPage, totalPages);
+  const farmers = useMemo(() => {
+    const start = (page - 1) * PAGE_SIZE;
+    return filteredFarmers.slice(start, start + PAGE_SIZE);
+  }, [filteredFarmers, page]);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    fetchFarmers();
+  }, [isAuthenticated, listVersion]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [selectedLocation, searchTerm]);
 
   const fetchLocations = async () => {
     try {
-      // Try different possible endpoints
-      const possibleEndpoints = [
-        '/api/users/locations/all',
-        '/api/locations/all',
-        '/api/locations',
-        '/api/users/locations',
-        '/api/admin/locations'
-      ];
-
-      let response = null;
-      for (const endpoint of possibleEndpoints) {
-        try {
-          response = await api.get<ApiResponse<LocationsResponse>>(endpoint, {
-            params: { limit: 100 }
-          });
-          break;
-        } catch (error: any) {
-          if (error.response?.status === 404) {
-            continue;
-          } else {
-            throw error;
-          }
-        }
-      }
-
-      if (!response) {
-        throw new Error('No valid API endpoint found for locations');
-      }
-
-      // Handle different response structures
-      let locationsData: Location[] = [];
-      if (response.data?.locations) {
-        locationsData = response.data.locations;
-      } else if (Array.isArray(response.data)) {
-        locationsData = response.data;
-      } else if (Array.isArray(response)) {
-        locationsData = response;
-      }
-
-      setLocations(locationsData);
+      const response = await api.get<ApiResponse<LocationsResponse>>('/api/users/locations/all', {
+        params: { limit: 500, page: 1 }
+      });
+      setLocations(sortLocationsDistrictFirst(unwrapRecords<Location>(response, "locations")));
     } catch (error: any) {
-      if (!error.isSuppressed) {
-        toast.error(t('failedToLoadLocations'));
-      }
-      setLocations([]);
+      toast.error(t('failedToLoadLocations'));
     }
   };
 
   const fetchFarmers = async () => {
     setIsLoading(true);
     try {
-      const filters: FarmerFilters = {
-        limit,
-        offset: (currentPage - 1) * limit,
-      };
+      const collected: Farmer[] = [];
+      const pageSize = 100;
+      let pageNumber = 1;
+      let reportedTotal = Infinity;
 
-      if (selectedLocation !== "all") {
-        const location = locations.find(l => l.name === selectedLocation);
-        if (location) {
-          filters.locationId = location.id;
-        }
+      while (pageNumber <= 50 && collected.length < reportedTotal) {
+        const response = await api.get<ApiResponse<FarmersResponse>>('/api/admin/farmers', {
+          params: {
+            limit: pageSize,
+            page: pageNumber,
+            offset: (pageNumber - 1) * pageSize,
+          },
+        });
+        const body = response as Record<string, any>;
+        const nested = body?.data?.data ?? body?.data ?? body;
+        const batch = unwrapRecords<Farmer>(response, "farmers");
+        reportedTotal = Number(nested?.count ?? nested?.total ?? nested?.pagination?.total ?? reportedTotal) || reportedTotal;
+        const before = new Set(collected.map((farmer) => farmer.id)).size;
+        collected.push(...batch);
+        const after = new Set(collected.map((farmer) => farmer.id)).size;
+        if (batch.length < pageSize || after === before) break;
+        pageNumber += 1;
       }
 
-      if (searchTerm.trim()) {
-        filters.search = searchTerm.trim();
-      }
-
-      // Try different possible endpoints
-      const possibleEndpoints = [
-        '/api/admin/farmers',
-        '/api/farmers',
-        '/api/users/farmers'
-      ];
-
-      let response = null;
-      for (const endpoint of possibleEndpoints) {
-        try {
-          response = await api.get<ApiResponse<FarmersResponse>>(endpoint, {
-            params: filters
-          });
-          break;
-        } catch (error: any) {
-          if (error.response?.status === 404) {
-            continue;
-          } else {
-            throw error;
-          }
-        }
-      }
-
-      if (!response) {
-        throw new Error('No valid API endpoint found for farmers');
-      }
-
-      // Handle different response structures
-      let farmersData: Farmer[] = [];
-      let count = 0;
-
-      if (response.data?.farmers) {
-        farmersData = response.data.farmers;
-        count = response.data.count || response.data.farmers.length;
-      } else if (response.data?.data?.farmers) {
-        farmersData = response.data.data.farmers;
-        count = response.data.data.count || response.data.data.farmers.length;
-      } else if (Array.isArray(response.data)) {
-        farmersData = response.data;
-        count = response.data.length;
-      } else if (Array.isArray(response)) {
-        farmersData = response;
-        count = response.length;
-      }
-
-      setFarmers(farmersData);
-      setTotalCount(count);
+      const unique = Array.from(new Map(collected.map((farmer) => [farmer.id, farmer])).values());
+      setAllFarmers(unique);
     } catch (error: any) {
-      if (!error.isSuppressed) {
-        toast.error(t('failedToLoadFarmers'));
-      }
-      setFarmers([]);
-      setTotalCount(0);
+      toast.error(t('failedToLoadFarmers'));
+      setAllFarmers([]);
     } finally {
       setIsLoading(false);
     }
@@ -205,53 +194,19 @@ const Farmers: NextPage = () => {
     }
   };
 
-  const handleImportFarmers = () => {
-    setImportDialogOpen(true);
-  };
-
-  const fetchAllFarmersForExport = async (): Promise<Farmer[]> => {
-    try {
-      const filters: FarmerFilters = {
-        limit: 100,
-        offset: 0,
-      };
-
-      if (selectedLocation !== "all") {
-        const location = locations.find(l => l.name === selectedLocation);
-        if (location) {
-          filters.locationId = location.id;
-        }
-      }
-
-      if (searchTerm.trim()) {
-        filters.search = searchTerm.trim();
-      }
-
-      const response = await api.get<ApiResponse<FarmersResponse>>('/api/admin/farmers', {
-        params: filters
-      });
-
-      return response.data.farmers;
-    } catch (error) {
-      throw error;
-    }
-  };
-
   const handleExportFarmers = async () => {
     setIsExporting(true);
     try {
-      const allFarmers = await fetchAllFarmersForExport();
-
-      if (allFarmers.length === 0) {
+      if (filteredFarmers.length === 0) {
         toast.error(t('noDataToExport'));
         return;
       }
 
-      const exportData = allFarmers.map(farmer => ({
+      const exportData = filteredFarmers.map(farmer => ({
         [t('farmerId')]: farmer.id,
         [t('name')]: farmer.name,
         [t('phoneNumber')]: farmer.phone,
-        [t('locations')]: farmer.locations.map(loc => loc.name).join('; '),
+        [t('locations')]: (farmer.locations || []).map(loc => loc.name).join('; '),
         [t('status')]: farmer.isActive ? t('active') : t('inactive'),
         [t('createdAt')]: new Date(farmer.createdAt).toLocaleDateString(),
         [t('updatedAt')]: new Date(farmer.updatedAt).toLocaleDateString(),
@@ -268,7 +223,7 @@ const Farmers: NextPage = () => {
 
       api.exportAsCSV(exportData, filename);
 
-      toast.success(t('farmersExportedSuccessfully') + ` (${allFarmers.length} ${t('farmers')})`);
+      toast.success(t('farmersExportedSuccessfully') + ` (${filteredFarmers.length} ${t('farmers')})`);
     } catch (error: any) {
       toast.error(t('failedToExportFarmers'));
     } finally {
@@ -280,7 +235,7 @@ const Farmers: NextPage = () => {
     setSelectedFarmer(farmerId);
     setViewDialogOpen(true);
   };
-  
+
   const handleEditFarmer = (farmer: Farmer) => {
     setFarmerToEdit(farmer);
     setViewDialogOpen(false);
@@ -288,39 +243,139 @@ const Farmers: NextPage = () => {
   };
 
   const handleDialogSuccess = () => {
-    fetchFarmers();
     setSelectedFarmer(null);
+    setSearchTerm("");
+    setCurrentPage(1);
+    if (!sectorOnly) setSelectedLocation("all");
+    setListVersion((version) => version + 1);
   };
 
-  const totalPages = Math.ceil(totalCount / limit);
-
-  const handlePageChange = (page: number) => {
-    if (page >= 1 && page <= totalPages) {
-      setCurrentPage(page);
+  const handlePageChange = (nextPage: number) => {
+    if (nextPage >= 1 && nextPage <= totalPages) {
+      setCurrentPage(nextPage);
     }
   };
 
-  const handleLimitChange = (newLimit: number) => {
-    setLimit(newLimit);
-    setCurrentPage(1);
-  };
-
-  // Custom status badge component
   const StatusBadge = ({ isActive }: { isActive: boolean }) => {
     if (isActive) {
       return (
-        <Badge style={{ backgroundColor: '#ECFDF6', color: '#16a34a', border: '1px solid #ECFDF6' }} className="hover:opacity-80">
+        <Badge className="border-[#ECFDF6] bg-[#ECFDF6] text-[#16a34a] hover:border-[#16a34a] hover:bg-[#16a34a] hover:text-white">
           {t("active")}
         </Badge>
       );
-    } else {
-      return (
-        <Badge style={{ backgroundColor: '#adc9e3', color: '#eab308', border: '1px solid #eab308' }} className="hover:opacity-80">
-          {t("inactive")}
-        </Badge>
-      );
     }
+    return (
+      <Badge className="border-[#FEE2E2] bg-[#FEF2F2] text-[#DC2626] hover:border-[#DC2626] hover:bg-[#DC2626] hover:text-white">
+        {t("inactive")}
+      </Badge>
+    );
   };
+
+  const columns = [
+    {
+      id: "index",
+      header: "#",
+      width: "72px",
+      numeric: true,
+      sortable: false,
+      value: (row: Farmer) => {
+        const index = farmers.findIndex((farmer) => farmer.id === row.id);
+        return (page - 1) * PAGE_SIZE + index + 1;
+      },
+      cell: (row: Farmer) => {
+        const index = farmers.findIndex((farmer) => farmer.id === row.id);
+        return (page - 1) * PAGE_SIZE + Math.max(0, index) + 1;
+      },
+    },
+    {
+      id: "name",
+      header: t("name"),
+      value: (row: Farmer) => row.name,
+      cell: (row: Farmer) => (
+        <button
+          type="button"
+          className="truncate text-left font-semibold text-slate-900 hover:text-[#147677]"
+          onClick={() => handleViewFarmer(row.id)}
+        >
+          {row.name}
+        </button>
+      ),
+    },
+    {
+      id: "phone",
+      header: t("phone"),
+      value: (row: Farmer) => row.phone,
+    },
+    {
+      id: "locations",
+      header: t("locations"),
+      value: (row: Farmer) => (row.locations || []).map((location) => location.name).join(", "),
+      cell: (row: Farmer) => (row.locations || []).map((location) => location.name).join(", ") || "—",
+    },
+    {
+      id: "status",
+      header: t("status"),
+      width: "120px",
+      value: (row: Farmer) => (row.isActive ? t("active") : t("inactive")),
+      cell: (row: Farmer) => <StatusBadge isActive={row.isActive} />,
+    },
+    {
+      id: "joinedDate",
+      header: t("joinedDate"),
+      width: "140px",
+      value: (row: Farmer) => new Date(row.createdAt).getTime(),
+      cell: (row: Farmer) => new Date(row.createdAt).toLocaleDateString(),
+    },
+    {
+      id: "__actions",
+      header: t("actions"),
+      width: "96px",
+      sortable: false,
+      cell: (row: Farmer) => (
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-8 w-8 p-0 hover:bg-gray-100"
+          >
+            <MoreHorizontal className="h-4 w-4 text-slate-500" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-56">
+          <DropdownMenuItem
+            onClick={() => handleViewFarmer(row.id)}
+            className="cursor-pointer"
+          >
+            <User className="h-4 w-4 mr-2 text-[#147677]" />
+            {t("viewDetails")}
+          </DropdownMenuItem>
+          {canEditFarmers && (
+            <DropdownMenuItem
+              onClick={() => handleEditFarmer(row)}
+              className="cursor-pointer"
+            >
+              <Edit className="h-4 w-4 mr-2 text-[#147677]" />
+              {t("editFarmer")}
+            </DropdownMenuItem>
+          )}
+          {canEditFarmers && (
+            <>
+              <Separator className="my-1" />
+              <DropdownMenuItem
+                className="cursor-pointer"
+                onClick={() => handleDeleteFarmer(row.id)}
+              >
+                <Trash className="h-4 w-4 mr-2 text-[#e46064]" />
+                <span className="text-[#e46064]">{t("delete")}</span>
+              </DropdownMenuItem>
+            </>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    ),
+    },
+  ];
 
   return (
       <AppLayout>
@@ -330,338 +385,141 @@ const Farmers: NextPage = () => {
           </title>
         </Head>
 
-        <div className="space-y-4 md:space-y-6">
-          {/* Header section with white background */}
-          <div className="bg-white p-4 rounded-lg shadow-sm border border-gray-200">
-            <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
-              {/* Left side - Title only */}
-              <div className="flex items-center gap-2">
-                <h2 className="text-lg font-medium">{t("farmersManagement")}</h2>
-              </div>
+        <div className="space-y-4">
+          <div className="bg-white rounded-2xl px-5 py-4 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+            <h1 className="text-2xl font-bold text-slate-900 tracking-tight">
+              {t("farmers")}
+            </h1>
 
-              {/* Right side - Action buttons */}
-              <div className="flex flex-wrap w-full lg:w-auto items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {showImport && (
                 <Button
                     variant="outline"
-                    onClick={handleImportFarmers}
-                    className="bg-amber-600 hover:bg-amber-700 text-white hover:text-white border-amber-600"
+                    onClick={() => setImportDialogOpen(true)}
+                    className="border-gray-200 text-slate-600 hover:bg-gray-50"
                 >
                   <Upload className="h-4 w-4 mr-2" />
                   {t("importData")}
                 </Button>
+              )}
 
+              <Button
+                  variant="outline"
+                  onClick={handleExportFarmers}
+                  disabled={isExporting}
+                  className="border-gray-200 text-slate-600 hover:bg-gray-50"
+              >
+                <Download className="h-4 w-4 mr-2" />
+                {isExporting ? t("exporting") : t("exportData")}
+              </Button>
+
+              {canEditFarmers && (
                 <Button
-                    variant="outline"
-                    onClick={handleExportFarmers}
-                    disabled={isExporting}
-                    className="bg-green-600 hover:bg-green-700 text-white hover:text-white"
+                  variant="primary"
+                  onClick={() => setCreateDialogOpen(true)}
+                  className="rounded-lg"
                 >
-                  <Download className="h-4 w-4 mr-2" />
-                  {isExporting ? t("exporting") : t("exportData")}
+                  {t("addFarmer")}
                 </Button>
-              </div>
+              )}
             </div>
           </div>
 
-          <Card className="shadow-sm border border-gray-200 rounded-lg overflow-hidden">
-            <CardContent className="p-0">
-              {/* Header with Add Farmer, All Locations dropdown, and Search */}
-              <div className="p-3 md:p-4 bg-white border-b border-gray-200 flex flex-col sm:flex-row justify-between sm:justify-end items-stretch sm:items-center gap-3 md:gap-4">
-                <div className="flex flex-col sm:flex-row gap-3 md:gap-4 w-full sm:w-auto">
-                  {user?.role === 'admin' && (
-                    <Button 
-                      variant="primary" 
-                      onClick={() => setCreateDialogOpen(true)} 
-                      style={{ backgroundColor: '#147677', borderColor: '#147677' }}
-                      className="hover:opacity-90 text-white hover:bg-[#147677] w-full sm:w-auto"
-                    >
-                      <Plus className="h-4 w-4 mr-2" />
-                      <span className="hidden sm:inline">{t("addFarmer")}</span>
-                      <span className="sm:hidden">{t("addFarmer")}</span>
-                    </Button>
-                  )}
+          <div className="bg-white rounded-2xl border border-gray-100 shadow-[0_8px_24px_rgba(15,40,80,0.06)] px-5 pt-5 pb-4">
+            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-4">
+              <h2 className="text-base font-bold text-slate-900">
+                {t("listOfFarmers")}
+              </h2>
 
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button
-                        variant="outline"
-                        style={{ borderColor: '#66a9e3', color: '#66a9e3' }}
-                        className="hover:bg-blue-50 w-full sm:w-auto"
-                      >
-                        <MapPin className="h-4 w-4 mr-2" />
-                        <span className="truncate">{selectedLocation === "all" ? t("allLocations") : selectedLocation}</span>
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent>
-                      {locations.map((location) => (
-                        <DropdownMenuItem key={location.id} onClick={() => setSelectedLocation(location.name)}>
-                          {location.name}
-                        </DropdownMenuItem>
-                      ))}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                </div>
-                
-                <div className="relative w-full sm:w-auto">
-                  <Search className="absolute left-3 top-3 h-4 w-4 text-gray-400" />
+              <div className="flex w-full sm:w-auto items-center gap-2">
+                <div className="relative flex-1 sm:flex-none">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
                   <Input
                     type="search"
-                    placeholder={t("searchFarmers") || "Search farmers..."}
-                    className="pl-10 w-full sm:w-[250px] md:w-[300px] bg-gray-50 border-gray-200"
+                    placeholder={t("search")}
+                    className="pl-10 h-10 w-full sm:w-[220px] rounded-full bg-[#F3F4F6] border-0 shadow-none focus-visible:ring-1 focus-visible:ring-[#147677]/30"
                     value={searchTerm}
-                    onChange={(e) => setSearchTerm(e.target.value)}
+                    onChange={(e) => {
+                      setSearchTerm(e.target.value);
+                      setCurrentPage(1);
+                    }}
                   />
                 </div>
+
+                <Select
+                  value={selectedLocation}
+                  onValueChange={(value) => {
+                    setSelectedLocation(value);
+                    setCurrentPage(1);
+                  }}
+                >
+                  <SelectTrigger
+                    className="h-10 w-full sm:w-[220px] rounded-lg border-gray-200 bg-white gap-2"
+                    aria-label={t("location")}
+                  >
+                    <MapPin className="h-4 w-4 shrink-0 text-[#147677]" />
+                    <SelectValue placeholder={t("selectLocation")} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {!sectorOnly && (
+                      <SelectItem value="all">{t("allLocations")}</SelectItem>
+                    )}
+                    {farmerLocations.map((location) => (
+                      <SelectItem key={location.id} value={location.name}>
+                        {locationDisplayName(location)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
               </div>
+            </div>
 
-              {isLoading ? (
-                  <div className="flex items-center justify-center py-16">
-                    <div className="flex flex-col items-center space-y-3">
-                      <Loader2 className="animate-spin h-8 w-8" style={{ color: '#2580f5' }} />
-                      <span className="text-gray-500">{t("loading") || "Loading..."}</span>
-                    </div>
-                  </div>
-              ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full">
-                      <thead  className="bg-[#f2f5fa] text-black">
-                      <tr>
-                        <th className="py-4 px-6 text-left font-semibold text-sm">
-                          #
-                        </th>
-                        <th className="py-4 px-6 text-left font-semibold text-sm">
-                          {t("name") || "Farmer Name"}
-                        </th>
-                        <th className="py-4 px-3 md:px-6 text-left font-semibold text-sm hidden sm:table-cell">
-                          {t("phone") || "Phone"}
-                        </th>
-                        <th className="py-4 px-3 md:px-6 text-left font-semibold text-sm">
-                          {t("locations") || "Location"}
-                        </th>
-                        <th className="py-4 px-3 md:px-6 text-left font-semibold text-sm hidden md:table-cell">
-                          {t("status") || "Status"}
-                        </th>
-                        <th className="py-4 px-3 md:px-6 text-left font-semibold text-sm hidden lg:table-cell">
-                          {t("joinedDate") || "Joined Date"}
-                        </th>
-                        <th className="py-4 px-3 md:px-6 text-center font-semibold text-sm">
-                          {t("actions") || "Actions"}
-                        </th>
-                      </tr>
-                      </thead>
-                      <tbody className="bg-white">
-                      {farmers.length === 0 ? (
-                          <tr>
-                            <td colSpan={7} className="py-16 text-center px-4">
-                              <div className="flex flex-col items-center space-y-3">
-                                <User className="h-12 w-12 text-gray-300" />
-                                <div className="text-gray-500 font-medium">{t("noFarmersFound") || "No farmers found"}</div>
-                                <div className="text-sm text-gray-400">{t("tryAdjustingFilters") || "Try adjusting your search criteria"}</div>
-                              </div>
-                            </td>
-                          </tr>
-                      ) : (
-                          farmers.map((farmer, index) => (
-                              <tr
-                                  key={farmer.id}
-                                  className={`border-b border-gray-100 hover:bg-gray-50 cursor-pointer transition-colors duration-150 ${
-                                    index % 2 === 0 ? 'bg-white' : 'bg-gray-50'
-                                  }`}
-                                  onClick={() => handleViewFarmer(farmer.id)}
-                              >
-                                <td className="py-4 px-3 md:px-6 text-sm text-gray-900">
-                                  {(currentPage - 1) * limit + index + 1}
-                                </td>
-                                <td className="py-4 px-3 md:px-6">
-                                  <div className="font-medium text-gray-900">{farmer.name}</div>
-                                  <div className="text-xs text-gray-500 sm:hidden mt-1">{farmer.phone}</div>
-                                </td>
-                                <td className="py-4 px-3 md:px-6 hidden sm:table-cell">
-                                  <div className="text-sm text-gray-600 font-mono">{farmer.phone}</div>
-                                </td>
-                                <td className="py-4 px-3 md:px-6">
-                                  <div className="flex flex-wrap gap-1">
-                                    {farmer.locations.map((location, idx) => (
-                                        <span key={idx} className="text-sm text-gray-700">
-                                          {location.name}
-                                          {idx < farmer.locations.length - 1 && ", "}
-                                        </span>
-                                    ))}
-                                  </div>
-                                </td>
-                                <td className="py-4 px-3 md:px-6 hidden md:table-cell">
-                                  <StatusBadge isActive={farmer.isActive} />
-                                </td>
-                                <td className="py-4 px-3 md:px-6 hidden lg:table-cell">
-                                  <div className="text-sm text-gray-600">
-                                    {new Date(farmer.createdAt).toLocaleDateString()}
-                                  </div>
-                                </td>
-                                <td className="py-4 px-3 md:px-6 text-center">
-                                  <DropdownMenu>
-                                    <DropdownMenuTrigger asChild onClick={(e) => e.stopPropagation()}>
-                                      <Button 
-                                        variant="ghost" 
-                                        size="sm" 
-                                        className="h-8 w-8 p-0 hover:bg-gray-100 transition-colors"
-                                      >
-                                        <MoreHorizontal className="h-4 w-4" />
-                                      </Button>
-                                    </DropdownMenuTrigger>
-                                    <DropdownMenuContent align="end" className="w-56">
-                                      <DropdownMenuItem 
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          handleViewFarmer(farmer.id);
-                                        }}
-                                        className="cursor-pointer hover:bg-blue-50"
-                                      >
-                                        <User className="h-4 w-4 mr-2" style={{ color: '#2580f5' }} />
-                                        {t("viewProfile") || "View Profile"}
-                                      </DropdownMenuItem>
-                                      {user?.role === 'admin' && (
-                                        <DropdownMenuItem 
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            handleEditFarmer(farmer);
-                                          }}
-                                          className="cursor-pointer hover:bg-green-50"
-                                        >
-                                          <Edit className="h-4 w-4 mr-2" style={{ color: '#66a9e3' }} />
-                                          {t("editFarmer") || "Edit Farmer"}
-                                        </DropdownMenuItem>
-                                      )}
-                                      <DropdownMenuItem 
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          toast.info(t("sendMessageFeatureComingSoon") || "Feature coming soon");
-                                        }}
-                                        className="cursor-pointer hover:bg-purple-50"
-                                      >
-                                        <MessageSquare className="h-4 w-4 mr-2" style={{ color: '#adc9e3' }} />
-                                        {t("sendMessage") || "Send Message"}
-                                      </DropdownMenuItem>
-                                      {user?.role === 'admin' && (
-                                        <>
-                                          <Separator className="my-1" />
-                                          <DropdownMenuItem
-                                              className="cursor-pointer hover:bg-red-50"
-                                              onClick={(e) => {
-                                                e.stopPropagation();
-                                                handleDeleteFarmer(farmer.id);
-                                              }}
-                                          >
-                                            <Trash className="h-4 w-4 mr-2" style={{ color: '#e46064' }} />
-                                            <span style={{ color: '#e46064' }}>{t("delete") || "Delete"}</span>
-                                          </DropdownMenuItem>
-                                        </>
-                                      )}
-                                    </DropdownMenuContent>
-                                  </DropdownMenu>
-                                </td>
-                              </tr>
-                          ))
-                      )}
-                      </tbody>
-                    </table>
-                  </div>
-              )}
-
-              {/* Pagination Footer - Matching the provided design exactly */}
-              {totalCount > 0 && (
-                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between px-3 md:px-6 py-4 bg-white border-t border-gray-200 gap-4">
-                  <div className="flex flex-col sm:flex-row items-start sm:items-center text-sm text-gray-600 gap-2 w-full sm:w-auto">
-                    <span className="whitespace-nowrap">
-                      {farmers.length === 0 ? "0" : `${Math.min((currentPage - 1) * limit + 1, totalCount)}-${Math.min(currentPage * limit, totalCount)}`} of {totalCount} row(s) selected.
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <span className="hidden sm:inline">Rows per page</span>
-                      <span className="sm:hidden">Per page</span>
-                      <select 
-                        className="border border-gray-300 rounded px-2 py-1 text-sm bg-white"
-                        value={limit}
-                        onChange={(e) => handleLimitChange(parseInt(e.target.value))}
-                      >
-                        <option value="10">10</option>
-                        <option value="20">20</option>
-                        <option value="50">50</option>
-                        <option value="100">100</option>
-                      </select>
-                    </div>
-                  </div>
-                  
-                  <div className="flex items-center space-x-2 md:space-x-4 w-full sm:w-auto justify-between sm:justify-end">
-                    <span className="text-sm text-gray-600 hidden sm:inline">
-                      Page {currentPage} of {totalPages}
-                    </span>
-                    <span className="text-sm text-gray-600 sm:hidden">
-                      {currentPage}/{totalPages}
-                    </span>
-                    
-                    <div className="flex items-center space-x-1">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={currentPage === 1}
-                        onClick={() => handlePageChange(1)}
-                        className="h-8 w-8 p-0 hover:bg-gray-100 disabled:opacity-50"
-                        title="First page"
-                      >
-                        <ChevronsLeft className="h-4 w-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={currentPage === 1}
-                        onClick={() => handlePageChange(currentPage - 1)}
-                        className="h-8 w-8 p-0 hover:bg-gray-100 disabled:opacity-50"
-                        title="Previous page"
-                      >
-                        <ChevronLeft className="h-4 w-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={currentPage === totalPages}
-                        onClick={() => handlePageChange(currentPage + 1)}
-                        className="h-8 w-8 p-0 hover:bg-gray-100 disabled:opacity-50"
-                        title="Next page"
-                      >
-                        <ChevronRight className="h-4 w-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={currentPage === totalPages}
-                        onClick={() => handlePageChange(totalPages)}
-                        className="h-8 w-8 p-0 hover:bg-gray-100 disabled:opacity-50"
-                        title="Last page"
-                      >
-                        <ChevronsRight className="h-4 w-4" />
-                      </Button>
-                    </div>
-                  </div>
+            <DataTable
+              label={t("farmers")}
+              variant="sheet"
+              data={farmers}
+              columns={columns}
+              getRowId={(row) => String(row.id)}
+              loading={isLoading}
+              skeletonRows={PAGE_SIZE}
+              rowHeight={56}
+              emptyState={
+                <div className="flex flex-col items-center space-y-2">
+                  <User className="h-10 w-10 text-gray-300" />
+                  <div className="text-slate-600 font-medium">{t("noFarmersFound")}</div>
                 </div>
-              )}
-            </CardContent>
-          </Card>
+              }
+            />
 
-          <div className="text-xs text-muted-foreground text-center mt-4">
-            {t("dataLastUpdated")}: {new Date().toLocaleString()}
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4">
+              <p className="text-sm text-slate-500">
+                {t("showingEntries", { count: isLoading ? 0 : farmers.length, total: totalCount })}
+              </p>
+              <Pagination
+                label={t("farmers")}
+                variant="boxed"
+                showEdges
+                count={totalPages}
+                page={page}
+                onPageChange={handlePageChange}
+              />
+            </div>
           </div>
         </div>
 
-        <ImportFarmersDialog
-            open={importDialogOpen}
-            onOpenChange={setImportDialogOpen}
-            locations={locations}
-            onSuccess={handleDialogSuccess}
-        />
+        {showImport && (
+          <ImportFarmersDialog
+              open={importDialogOpen}
+              onOpenChange={setImportDialogOpen}
+              locations={farmerLocations}
+              onSuccess={handleDialogSuccess}
+          />
+        )}
 
         <CreateFarmerDialog
             open={createDialogOpen}
             onOpenChange={setCreateDialogOpen}
-            locations={locations}
+            locations={farmerLocations}
             onSuccess={handleDialogSuccess}
         />
 
@@ -670,13 +528,14 @@ const Farmers: NextPage = () => {
             onOpenChange={setViewDialogOpen}
             farmerId={selectedFarmer}
             onEdit={handleEditFarmer}
+            canEdit={canEditFarmers}
         />
 
         <EditFarmerDialog
             open={editDialogOpen}
             onOpenChange={setEditDialogOpen}
             farmer={farmerToEdit}
-            locations={locations}
+            locations={farmerLocations}
             onSuccess={handleDialogSuccess}
         />
       </AppLayout>
